@@ -75,27 +75,23 @@ def section_gudang(stok: pd.DataFrame):
     st.dataframe(g, hide_index=True)
 
 
-# ---------- 2. Tren barang masuk vs keluar (butuh API) ----------
-def section_pergerakan():
-    st.subheader("2. Tren barang masuk vs keluar")
-    if not API_URL:
-        st.info("Dataset CSV ini tidak punya riwayat barang masuk/keluar. "
-                "Isi API_URL di Secrets untuk menampilkan grafik ini.")
-        return
+# ---------- 2. Sebaran stok per zona rak (lorong) ----------
+def section_zona_rak(stok: pd.DataFrame):
+    st.subheader("2. Sebaran stok per zona rak (lorong)")
+    # Kode rak: <huruf gudang><nomor lorong>-<slot>, contoh A18-2 = gudang 1, lorong 18
+    df = stok.assign(lorong=stok["letak_rak"].str.extract(r"^[A-Z](\d+)-")[0])
+    z = df.groupby(["lorong", "gudang"], as_index=False)["jumlah_stok"].sum()
+    z = z.sort_values("lorong")
 
-    periode = st.radio("Periode", ["7d", "30d", "90d"], index=1, horizontal=True)
-    # Diharapkan: data = [{tanggal, masuk, keluar}]. Untuk 90d, backend mengelompokkan per minggu.
-    df = pd.DataFrame(fetch_json(f"/dashboard/stock-movement?range={periode}")["data"])
-    df["tanggal"] = pd.to_datetime(df["tanggal"])
-    df["selisih_bersih"] = df["masuk"] - df["keluar"]
+    fig = px.bar(z, x="lorong", y="jumlah_stok", color="gudang", barmode="stack",
+                 labels={"lorong": "Lorong", "jumlah_stok": "Total unit", "gudang": "Gudang"})
+    st.plotly_chart(fig)
 
-    long = df.melt(id_vars="tanggal", value_vars=["masuk", "keluar"],
-                   var_name="jenis", value_name="unit")
-    st.plotly_chart(px.line(long, x="tanggal", y="unit", color="jenis", markers=True))
-
-    c1, c2 = st.columns(2)
-    c1.metric("Total masuk", f"{int(df['masuk'].sum()):,}")
-    c2.metric("Selisih bersih", f"{int(df['selisih_bersih'].sum()):,}")
+    teratas = (z.groupby("lorong", as_index=False)["jumlah_stok"].sum()
+                 .sort_values("jumlah_stok", ascending=False).head(5)
+                 .rename(columns={"jumlah_stok": "total_unit"}))
+    st.write("Lima lorong dengan stok terbanyak")
+    st.dataframe(teratas, hide_index=True)
 
 
 # ---------- 3. Barang stok rendah dan habis ----------
@@ -230,7 +226,7 @@ def main():
 
     section_gudang(stok)
     st.divider()
-    section_pergerakan()
+    section_zona_rak(stok)
     st.divider()
     section_stok_rendah(master, stok)
     st.divider()
