@@ -103,12 +103,19 @@ def sidebar_filter(stok: pd.DataFrame) -> dict:
     kategori_opsi = sorted(stok["kategori"].unique())
     kategori = st.sidebar.multiselect("Kategori", kategori_opsi, default=kategori_opsi)
 
+    cari = st.sidebar.text_input("Cari nama produk / kode",
+                                 placeholder="mis. socks, trainer, FKS-SOC").strip()
+
     return {"start": start, "end": end, "semua_periode": semua,
-            "gudang": gudang, "kategori": kategori}
+            "gudang": gudang, "kategori": kategori, "cari": cari}
 
 
 def terapkan_filter(stok: pd.DataFrame, f: dict, dengan_periode: bool = True) -> pd.DataFrame:
     df = stok[stok["gudang"].isin(f["gudang"]) & stok["kategori"].isin(f["kategori"])]
+    if f["cari"]:
+        kata = f["cari"]
+        df = df[df["nama_barang"].str.contains(kata, case=False, na=False, regex=False) |
+                df["kode_barang"].str.contains(kata, case=False, na=False, regex=False)]
     if dengan_periode and not f["semua_periode"]:
         # Rentang dibuat inklusif sampai akhir hari terakhir
         df = df[df["tanggal_pengecekan_terakhir"].between(
@@ -177,7 +184,7 @@ def section_zona_rak(stok: pd.DataFrame):
 # ---------- 3. Barang stok rendah dan habis ----------
 def section_stok_rendah(master: pd.DataFrame, stok: pd.DataFrame):
     st.subheader("3. Barang stok rendah dan habis")
-    df = stok.merge(master[["kode_barang", "nama_barang", "minimum_stok"]],
+    df = stok.merge(master[["kode_barang", "minimum_stok"]],
                     on="kode_barang", how="left")
     df = df[(df["jumlah_stok"] <= df["minimum_stok"]) | (df["jumlah_stok"] == 0)].copy()
     df["status"] = df["jumlah_stok"].map(lambda x: "Habis" if x == 0 else "Rendah")
@@ -268,6 +275,10 @@ def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
                       kasir["tgl_batch"].between(f["start"], f["end"])]
     # Filter kategori (baris tanpa kategori tetap ikut)
     kasir = kasir[kasir["kategori_kasir"].isna() | kasir["kategori_kasir"].isin(f["kategori"])]
+    if f["cari"]:
+        kasir = kasir[
+            kasir["nama_barang_kasir"].str.contains(f["cari"], case=False, na=False, regex=False) |
+            kasir["kode_barang"].str.contains(f["cari"], case=False, na=False, regex=False)]
 
     semua_batch = sorted(kasir["batch"].unique())
     if not semua_batch:
@@ -349,7 +360,8 @@ def main():
                          .set_index("kode_barang")["kategori_kasir"])
     m = master.assign(kategori=master["kode_barang"].map(kategori_map)
                       .fillna("Kategori " + master["id_kategori"].astype(str)))
-    stok = stok.merge(m[["kode_barang", "kategori"]], on="kode_barang", how="left")
+    stok = stok.merge(m[["kode_barang", "nama_barang", "kategori"]], on="kode_barang", how="left")
+    stok["nama_barang"] = stok["nama_barang"].fillna("(tanpa nama)")
     stok["kategori"] = stok["kategori"].fillna("Tanpa kategori")
 
     f = sidebar_filter(stok)
@@ -360,13 +372,14 @@ def main():
     periode = "Semua periode" if f["semua_periode"] else \
         f"{f['start']:%d %b %Y} – {f['end']:%d %b %Y}"
     st.caption(f"Sumber data: {sumber} · Periode: {periode} · "
-               f"{len(f['gudang'])} gudang · {len(f['kategori'])} kategori")
+               f"{len(f['gudang'])} gudang · {len(f['kategori'])} kategori"
+               + (f" · Pencarian: \"{f['cari']}\"" if f["cari"] else ""))
 
     if not f["gudang"] or not f["kategori"]:
         st.warning("Pilih minimal satu gudang dan satu kategori di sidebar.")
         st.stop()
     if stok_f.empty:
-        st.warning("Tidak ada data stok pada filter yang dipilih. Coba perlebar periode.")
+        st.warning("Tidak ada data stok pada filter yang dipilih. Coba perlebar periode atau ubah kata pencarian.")
         st.stop()
 
     section_ringkasan(stok_f)
