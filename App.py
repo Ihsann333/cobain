@@ -289,10 +289,11 @@ def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
         m = k.merge(total_stok, on="kode_barang", how="outer", indicator=True)
         m["selisih"] = m["stok_kasir"] - m["jumlah_stok"]
 
-        status = m["_merge"].map({"both": "Sesuai",
-                                  "left_only": "Hanya di kasir",
-                                  "right_only": "Hanya di gudang"})
-        status = status.mask(m["_merge"].eq("both") & (m["selisih"] != 0), "Berbeda jumlah")
+        merge_str = m["_merge"].astype(str)  # _merge bertipe categorical, ubah ke string dulu
+        status = merge_str.map({"both": "Sesuai",
+                                "left_only": "Hanya di kasir",
+                                "right_only": "Hanya di gudang"})
+        status = status.mask(merge_str.eq("both") & (m["selisih"] != 0), "Berbeda jumlah")
         m["status"] = status
         m["batch"] = batch
         detail.append(m)
