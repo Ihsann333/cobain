@@ -1,3 +1,4 @@
+import re
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -59,6 +60,83 @@ def load_kasir() -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
 
 
+def parse_batch_date(nama: str):
+    """Ambil tanggal dari nama file batch, mis. kasir_2025-03-14 atau kasir_20250314."""
+    m = re.search(r"(\d{4})[-_]?(\d{2})[-_]?(\d{2})", nama)
+    if not m:
+        return pd.NaT
+    try:
+        return pd.Timestamp(f"{m[1]}-{m[2]}-{m[3]}")
+    except ValueError:
+        return pd.NaT
+
+
+# ---------- Filter global (sidebar) ----------
+def sidebar_filter(stok: pd.DataFrame) -> dict:
+    st.sidebar.header("Filter")
+
+    # Periode, berdasarkan tanggal pengecekan terakhir
+    tgl = stok["tanggal_pengecekan_terakhir"].dropna()
+    tmin, tmax = tgl.min().normalize(), tgl.max().normalize()
+
+    preset = st.sidebar.radio(
+        "Periode pengecekan",
+        ["Semua", "7 hari terakhir", "30 hari terakhir", "90 hari terakhir", "Kustom"],
+        help="Dihitung dari tanggal pengecekan terbaru di data, bukan dari hari ini.")
+    semua = preset == "Semua"
+    if preset == "Kustom":
+        rentang = st.sidebar.date_input("Rentang tanggal", (tmin.date(), tmax.date()),
+                                        min_value=tmin.date(), max_value=tmax.date())
+        if isinstance(rentang, (tuple, list)) and len(rentang) == 2:
+            start, end = pd.Timestamp(rentang[0]), pd.Timestamp(rentang[1])
+        else:  # user baru pilih satu tanggal
+            start, end = tmin, tmax
+    elif semua:
+        start, end = tmin, tmax
+    else:
+        hari = int(preset.split()[0])
+        start, end = max(tmin, tmax - pd.Timedelta(days=hari)), tmax
+
+    gudang_opsi = sorted(stok["gudang"].unique())
+    gudang = st.sidebar.multiselect("Gudang", gudang_opsi, default=gudang_opsi)
+
+    kategori_opsi = sorted(stok["kategori"].unique())
+    kategori = st.sidebar.multiselect("Kategori", kategori_opsi, default=kategori_opsi)
+
+    return {"start": start, "end": end, "semua_periode": semua,
+            "gudang": gudang, "kategori": kategori}
+
+
+def terapkan_filter(stok: pd.DataFrame, f: dict, dengan_periode: bool = True) -> pd.DataFrame:
+    df = stok[stok["gudang"].isin(f["gudang"]) & stok["kategori"].isin(f["kategori"])]
+    if dengan_periode and not f["semua_periode"]:
+        # Rentang dibuat inklusif sampai akhir hari terakhir
+        df = df[df["tanggal_pengecekan_terakhir"].between(
+            f["start"], f["end"] + pd.Timedelta(days=1) - pd.Timedelta(seconds=1))]
+    return df.copy()
+
+
+# ---------- 0. Ringkasan & aktivitas pengecekan ----------
+def section_ringkasan(stok: pd.DataFrame):
+    st.subheader("Ringkasan & aktivitas pengecekan")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total unit", f"{int(stok['jumlah_stok'].sum()):,}")
+    c2.metric("Jumlah SKU", stok["kode_barang"].nunique())
+    c3.metric("Stok kosong", int((stok["jumlah_stok"] == 0).sum()))
+    lama = (TODAY - stok["tanggal_pengecekan_terakhir"]).dt.days
+    c4.metric("Belum dicek > 30 hari", int((lama > 30).sum()))
+
+    t = stok.dropna(subset=["tanggal_pengecekan_terakhir"]).copy()
+    if t.empty:
+        return
+    t["minggu"] = t["tanggal_pengecekan_terakhir"].dt.to_period("W").dt.start_time
+    tren = t.groupby(["minggu", "gudang"], as_index=False).size().rename(columns={"size": "jumlah_cek"})
+    fig = px.line(tren, x="minggu", y="jumlah_cek", color="gudang", markers=True,
+                  title="Jumlah barang yang dicek per minggu",
+                  labels={"minggu": "Minggu", "jumlah_cek": "Jumlah barang dicek", "gudang": "Gudang"})
+    st.plotly_chart(fig)
+
+
 # ---------- 1. Distribusi stok per gudang ----------
 def section_gudang(stok: pd.DataFrame):
     st.subheader("1. Distribusi stok per gudang")
@@ -79,12 +157,14 @@ def section_gudang(stok: pd.DataFrame):
 def section_zona_rak(stok: pd.DataFrame):
     st.subheader("2. Sebaran stok per zona rak (lorong)")
     # Kode rak: <huruf gudang><nomor lorong>-<slot>, contoh A18-2 = gudang 1, lorong 18
-    df = stok.assign(lorong=stok["letak_rak"].str.extract(r"^[A-Z](\d+)-")[0])
-    z = df.groupby(["lorong", "gudang"], as_index=False)["jumlah_stok"].sum()
-    z = z.sort_values("lorong")
+    df = stok.assign(lorong=pd.to_numeric(stok["letak_rak"].str.extract(r"^[A-Z](\d+)-")[0]))
+    df = df.dropna(subset=["lorong"])
+    df["lorong"] = df["lorong"].astype(int)
+    z = df.groupby(["lorong", "gudang"], as_index=False)["jumlah_stok"].sum().sort_values("lorong")
 
     fig = px.bar(z, x="lorong", y="jumlah_stok", color="gudang", barmode="stack",
                  labels={"lorong": "Lorong", "jumlah_stok": "Total unit", "gudang": "Gudang"})
+    fig.update_xaxes(type="category")
     st.plotly_chart(fig)
 
     teratas = (z.groupby("lorong", as_index=False)["jumlah_stok"].sum()
@@ -116,13 +196,9 @@ def section_stok_rendah(master: pd.DataFrame, stok: pd.DataFrame):
 
 
 # ---------- 4. Stok per kategori ----------
-def section_kategori(master: pd.DataFrame, stok: pd.DataFrame, kategori_map: pd.Series):
+def section_kategori(stok: pd.DataFrame):
     st.subheader("4. Komposisi stok per kategori")
-    m = master.assign(kategori=master["kode_barang"].map(kategori_map)
-                      .fillna("Kategori " + master["id_kategori"].astype(str)))
-
-    per_sku = stok.groupby("kode_barang", as_index=False)["jumlah_stok"].sum()
-    per_sku = per_sku.merge(m[["kode_barang", "kategori"]], on="kode_barang", how="left")
+    per_sku = stok.groupby(["kode_barang", "kategori"], as_index=False)["jumlah_stok"].sum()
 
     g = per_sku.groupby("kategori", as_index=False).agg(
         total_unit=("jumlah_stok", "sum"),
@@ -139,7 +215,7 @@ def section_kategori(master: pd.DataFrame, stok: pd.DataFrame, kategori_map: pd.
 
 
 # ---------- 5. Selisih stok (butuh API) ----------
-def section_selisih():
+def section_selisih(f: dict):
     st.subheader("5. Selisih stok")
     if not API_URL:
         st.info("Dataset CSV ini tidak punya data kasus selisih stok. "
@@ -149,7 +225,12 @@ def section_selisih():
     # Diharapkan: data = {per_status: [{status, jumlah}],
     #                     tren_mingguan: [{minggu, kasus_baru}],
     #                     selisih_mutlak_terbuka: n}
-    d = fetch_json("/dashboard/stock-discrepancies")["data"]
+    try:
+        d = fetch_json("/dashboard/stock-discrepancies")["data"]
+    except Exception as e:
+        st.error(f"Gagal mengambil data dari API: {e}")
+        return
+
     st.metric("Total selisih mutlak yang masih terbuka",
               f"{int(d['selisih_mutlak_terbuka']):,}")
 
@@ -157,19 +238,48 @@ def section_selisih():
     per = pd.DataFrame(d["per_status"])
     c1.plotly_chart(px.bar(per, x="status", y="jumlah", title="Kasus per status",
                            category_orders={"status": ["OPEN", "IN_PROGRESS", "RESOLVED"]}))
+
     tren = pd.DataFrame(d["tren_mingguan"])
-    c2.plotly_chart(px.line(tren, x="minggu", y="kasus_baru", markers=True,
-                            title="Kasus baru per minggu"))
+    tren["minggu"] = pd.to_datetime(tren["minggu"], errors="coerce")
+    if not f["semua_periode"]:
+        tren = tren[tren["minggu"].between(f["start"], f["end"])]
+    if tren.empty:
+        c2.info("Tidak ada kasus baru pada periode ini.")
+    else:
+        c2.plotly_chart(px.line(tren, x="minggu", y="kasus_baru", markers=True,
+                                title="Kasus baru per minggu"))
+    st.caption("Filter periode hanya berlaku untuk tren mingguan. Kasus per status dan "
+               "selisih terbuka adalah kondisi terkini dari API.")
 
 
 # ---------- 6. Rekonsiliasi Kasir Pintar ----------
-def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame):
+def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
     st.subheader("6. Rekonsiliasi Kasir Pintar")
     if kasir.empty:
         st.info("Belum ada file di data/kasir/.")
         return
 
-    # Asumsi: data_stok di file kasir = total unit semua gudang
+    kasir = kasir.copy()
+    kasir["tgl_batch"] = kasir["batch"].map(parse_batch_date)
+
+    # Filter periode lewat tanggal di nama file batch (batch tanpa tanggal tetap ikut)
+    if not f["semua_periode"] and kasir["tgl_batch"].notna().any():
+        kasir = kasir[kasir["tgl_batch"].isna() |
+                      kasir["tgl_batch"].between(f["start"], f["end"])]
+    # Filter kategori (baris tanpa kategori tetap ikut)
+    kasir = kasir[kasir["kategori_kasir"].isna() | kasir["kategori_kasir"].isin(f["kategori"])]
+
+    semua_batch = sorted(kasir["batch"].unique())
+    if not semua_batch:
+        st.info("Tidak ada batch kasir pada periode/kategori yang dipilih.")
+        return
+    batch_pilih = st.multiselect("Batch yang dibandingkan", semua_batch, default=semua_batch)
+    kasir = kasir[kasir["batch"].isin(batch_pilih)]
+    if kasir.empty:
+        st.info("Pilih minimal satu batch.")
+        return
+
+    # Asumsi: data_stok di file kasir = total unit semua gudang yang dipilih
     total_stok = stok.groupby("kode_barang", as_index=False)["jumlah_stok"].sum()
 
     rows, detail = [], []
@@ -177,12 +287,12 @@ def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame):
         duplikat = int(k["kode_barang"].duplicated().sum())
         k = k.drop_duplicates("kode_barang")
         m = k.merge(total_stok, on="kode_barang", how="outer", indicator=True)
+        m["selisih"] = m["stok_kasir"] - m["jumlah_stok"]
 
         status = m["_merge"].map({"both": "Sesuai",
-                                  "left_only": "Tidak ditemukan",
-                                  "right_only": "Tidak ditemukan"})
-        status = status.mask(m["_merge"].eq("both") &
-                             (m["stok_kasir"] != m["jumlah_stok"]), "Berbeda jumlah")
+                                  "left_only": "Hanya di kasir",
+                                  "right_only": "Hanya di gudang"})
+        status = status.mask(m["_merge"].eq("both") & (m["selisih"] != 0), "Berbeda jumlah")
         m["status"] = status
         m["batch"] = batch
         detail.append(m)
@@ -192,7 +302,8 @@ def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame):
             "batch": batch,
             "Sesuai": int(cnt.get("Sesuai", 0)),
             "Berbeda jumlah": int(cnt.get("Berbeda jumlah", 0)),
-            "Tidak ditemukan": int(cnt.get("Tidak ditemukan", 0)),
+            "Hanya di kasir": int(cnt.get("Hanya di kasir", 0)),
+            "Hanya di gudang": int(cnt.get("Hanya di gudang", 0)),
             "Duplikat (diabaikan)": duplikat,
         })
 
@@ -200,41 +311,76 @@ def section_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame):
     st.dataframe(ringkas, hide_index=True)
 
     long = ringkas.melt(id_vars="batch",
-                        value_vars=["Sesuai", "Berbeda jumlah", "Tidak ditemukan"],
+                        value_vars=["Sesuai", "Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"],
                         var_name="status", value_name="jumlah")
     st.plotly_chart(px.bar(long, x="batch", y="jumlah", color="status", barmode="stack",
                            title="Hasil rekonsiliasi per batch"))
 
-    with st.expander("Detail baris yang tidak sesuai"):
+    with st.expander("Detail baris yang tidak sesuai", expanded=True):
         det = pd.concat(detail, ignore_index=True)
         det = det[det["status"] != "Sesuai"]
+        c1, c2 = st.columns(2)
+        status_pilih = c1.multiselect(
+            "Status", ["Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"],
+            default=["Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"])
+        min_selisih = c2.number_input("Selisih mutlak minimal", min_value=0, value=0, step=1)
+        det = det[det["status"].isin(status_pilih)]
+        det = det[det["selisih"].abs().fillna(min_selisih) >= min_selisih]
+        det = det.assign(abs_selisih=det["selisih"].abs()).sort_values(
+            "abs_selisih", ascending=False)
         st.dataframe(det[["batch", "kode_barang", "nama_barang_kasir",
-                          "stok_kasir", "jumlah_stok", "status"]], hide_index=True)
+                          "stok_kasir", "jumlah_stok", "selisih", "status"]],
+                     hide_index=True)
+    st.caption("Stok gudang pada rekonsiliasi mengikuti filter gudang dan kategori, "
+               "tetapi tidak dipotong periode agar total stok barang tetap utuh.")
 
 
 # ---------- Main ----------
 def main():
     st.title("Dashboard Stok AkutuStocks")
-    sumber = "API backend" if API_URL else "file CSV"
-    st.caption(f"Sumber data: {sumber} · {TODAY:%d %b %Y}")
 
     master, stok = load_local()
     kasir = load_kasir()
+
+    # Kategori per barang: utamakan dari file kasir, cadangan dari id_kategori master
     kategori_map = (kasir.dropna(subset=["kategori_kasir"])
                          .drop_duplicates("kode_barang")
                          .set_index("kode_barang")["kategori_kasir"])
+    m = master.assign(kategori=master["kode_barang"].map(kategori_map)
+                      .fillna("Kategori " + master["id_kategori"].astype(str)))
+    stok = stok.merge(m[["kode_barang", "kategori"]], on="kode_barang", how="left")
+    stok["kategori"] = stok["kategori"].fillna("Tanpa kategori")
 
-    section_gudang(stok)
+    f = sidebar_filter(stok)
+    stok_f = terapkan_filter(stok, f)                       # semua filter
+    stok_rekon = terapkan_filter(stok, f, dengan_periode=False)  # tanpa periode
+
+    sumber = "API backend" if API_URL else "file CSV"
+    periode = "Semua periode" if f["semua_periode"] else \
+        f"{f['start']:%d %b %Y} – {f['end']:%d %b %Y}"
+    st.caption(f"Sumber data: {sumber} · Periode: {periode} · "
+               f"{len(f['gudang'])} gudang · {len(f['kategori'])} kategori")
+
+    if not f["gudang"] or not f["kategori"]:
+        st.warning("Pilih minimal satu gudang dan satu kategori di sidebar.")
+        st.stop()
+    if stok_f.empty:
+        st.warning("Tidak ada data stok pada filter yang dipilih. Coba perlebar periode.")
+        st.stop()
+
+    section_ringkasan(stok_f)
     st.divider()
-    section_zona_rak(stok)
+    section_gudang(stok_f)
     st.divider()
-    section_stok_rendah(master, stok)
+    section_zona_rak(stok_f)
     st.divider()
-    section_kategori(master, stok, kategori_map)
+    section_stok_rendah(master, stok_f)
     st.divider()
-    section_selisih()
+    section_kategori(stok_f)
     st.divider()
-    section_rekonsiliasi(stok, kasir)
+    section_selisih(f)
+    st.divider()
+    section_rekonsiliasi(stok_rekon, kasir, f)
 
 
 if __name__ == "__main__":
