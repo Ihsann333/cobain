@@ -514,27 +514,54 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
     c3.metric("Hanya di kasir", f"{ringkas['Hanya di kasir'].sum():,}")
     c4.metric("Hanya di gudang", f"{ringkas['Hanya di gudang'].sum():,}")
 
-    kiri, kanan = st.columns([1.2, 1])
+    warna_status = {"Sesuai": "#10B981", "Berbeda jumlah": "#F59E0B",
+                    "Hanya di kasir": "#4F46E5", "Hanya di gudang": "#EF4444"}
+    urutan_status = list(warna_status)
+    semua_det = pd.concat(detail, ignore_index=True)
+
+    kiri, kanan = st.columns(2)
     with kiri:
-        with kartu("Hasil rekonsiliasi per batch"):
-            long = ringkas.melt(
-                id_vars="batch",
-                value_vars=["Sesuai", "Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"],
-                var_name="status", value_name="jumlah",
-            )
-            fig = px.bar(long, x="batch", y="jumlah", color="status", barmode="stack",
-                         color_discrete_map={"Sesuai": "#10B981", "Berbeda jumlah": "#F59E0B",
-                                             "Hanya di kasir": "#4F46E5", "Hanya di gudang": "#EF4444"},
-                         labels={"batch": "Batch", "jumlah": "Jumlah barang", "status": "Status"})
+        with kartu("Komposisi hasil rekonsiliasi"):
+            total = ringkas[urutan_status].sum().rename_axis("status").reset_index(name="jumlah")
+            persen_sesuai = total.loc[total["status"] == "Sesuai", "jumlah"].iloc[0] / max(total["jumlah"].sum(), 1) * 100
+            fig = px.pie(total, names="status", values="jumlah", hole=0.62,
+                         color="status", color_discrete_map=warna_status,
+                         category_orders={"status": urutan_status})
+            fig.update_traces(textinfo="value", sort=False, textfont_size=13)
+            fig.add_annotation(text=f"<b>{persen_sesuai:.1f}%</b><br>sesuai", showarrow=False, font_size=18)
             tampil_chart(fig, 340)
     with kanan:
-        with kartu("Ringkasan per batch"):
-            tampil_df(ringkas)
+        with kartu("Sebaran selisih pada barang yang jumlahnya berbeda"):
+            beda = semua_det[semua_det["status"] == "Berbeda jumlah"]
+            if beda.empty:
+                st.success("Tidak ada barang dengan jumlah berbeda.")
+            else:
+                sebaran = beda.groupby("selisih").size().reset_index(name="jumlah_barang").sort_values("selisih")
+                sebaran["label"] = sebaran["selisih"].map(lambda v: f"{int(v):+d}")
+                sebaran["arah"] = sebaran["selisih"].map(lambda v: "Kasir lebih sedikit" if v < 0 else "Kasir lebih banyak")
+                fig = px.bar(sebaran, x="label", y="jumlah_barang", color="arah", text="jumlah_barang",
+                             color_discrete_map={"Kasir lebih sedikit": "#F59E0B", "Kasir lebih banyak": "#4F46E5"},
+                             category_orders={"label": sebaran["label"].tolist()},
+                             labels={"label": "Selisih (stok kasir − stok gudang)", "jumlah_barang": "Jumlah barang"})
+                fig.update_traces(textposition="outside")
+                tampil_chart(fig, 340)
+
+    if len(ringkas) > 1:
+        with kartu("Perbandingan antar batch (porsi %)"):
+            long = ringkas.melt(id_vars="batch", value_vars=urutan_status, var_name="status", value_name="jumlah")
+            fig = px.bar(long, x="jumlah", y="batch", color="status", orientation="h", barmode="relative",
+                         color_discrete_map=warna_status, category_orders={"status": urutan_status},
+                         labels={"jumlah": "Jumlah barang", "batch": "", "status": "Status"})
+            fig.update_layout(barnorm="percent")
+            fig.update_xaxes(ticksuffix="%")
+            tampil_chart(fig, 120 + 60 * len(ringkas))
+
+    with kartu("Ringkasan per batch"):
+        tampil_df(ringkas)
 
     with st.container(border=True):
         st.markdown("**Detail baris yang tidak sesuai**")
-        det = pd.concat(detail, ignore_index=True)
-        det = det[det["status"] != "Sesuai"]
+        det = semua_det[semua_det["status"] != "Sesuai"]
         a, b = st.columns(2)
         status_pilih = a.multiselect(
             "Status", ["Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"],
