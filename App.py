@@ -17,7 +17,7 @@ DATA_DIR = APP_DIR / "data"
 TODAY = pd.Timestamp.today().normalize()
 BATAS_HARI_CEK = 30
 PALET = ["#4F46E5", "#06B6D4", "#F59E0B", "#10B981", "#EF4444", "#8B5CF6", "#EC4899", "#64748B"]
-WARNA_STATUS = {"Aman": "#10B981", "Rendah": "#F59E0B", "Habis": "#EF4444"}
+WARNA_STATUS = {"Aman": "#10B981", "Menipis": "#F59E0B", "Habis": "#EF4444"}
 
 # API_URL harus sudah termasuk prefix, misalnya https://api-akutustocks.domain.com/api/v1
 # Dipakai hanya untuk tab "Selisih Stok". Isi lewat Secrets (st.secrets["API_URL"]).
@@ -251,7 +251,7 @@ def terapkan_filter(stok: pd.DataFrame, f: dict, dengan_periode: bool = True) ->
 
 
 def hitung_status(master: pd.DataFrame, stok: pd.DataFrame) -> pd.DataFrame:
-    """Tambahkan minimum_stok, status (Aman/Rendah/Habis) dan hari_sejak_cek ke data stok."""
+    """Tambahkan minimum_stok, status (Aman/Menipis/Habis) dan hari_sejak_cek ke data stok."""
     df = stok.copy()
     df["jumlah_stok"] = pd.to_numeric(df["jumlah_stok"], errors="coerce").fillna(0)
     df = df.drop(columns=["minimum_stok"], errors="ignore")
@@ -262,7 +262,7 @@ def hitung_status(master: pd.DataFrame, stok: pd.DataFrame) -> pd.DataFrame:
     df["minimum_stok"] = pd.to_numeric(df["minimum_stok"], errors="coerce").fillna(0)
 
     df["status"] = "Aman"
-    df.loc[df["jumlah_stok"] <= df["minimum_stok"], "status"] = "Rendah"
+    df.loc[df["jumlah_stok"] <= df["minimum_stok"], "status"] = "Menipis"
     df.loc[df["jumlah_stok"] <= 0, "status"] = "Habis"
     df["hari_sejak_cek"] = (TODAY - to_naive_dt(df["tanggal_pengecekan_terakhir"])).dt.days
     return df
@@ -273,10 +273,10 @@ def tab_ringkasan(df: pd.DataFrame):
     kiri, kanan = st.columns([2, 1])
 
     with kiri:
-        with kartu("Aktivitas pengecekan per minggu"):
+        with kartu("Jumlah barang dicek tiap minggu"):
             t = df.assign(_tgl=to_naive_dt(df["tanggal_pengecekan_terakhir"])).dropna(subset=["_tgl"])
             if t.empty:
-                st.info("Belum ada tanggal pengecekan pada data ini.")
+                st.info("Data ini belum punya tanggal pengecekan.")
             else:
                 t["minggu"] = t["_tgl"].dt.to_period("W").dt.start_time
                 tren = t.groupby(["minggu", "gudang"], as_index=False).size().rename(columns={"size": "jumlah_cek"})
@@ -287,8 +287,8 @@ def tab_ringkasan(df: pd.DataFrame):
                 tampil_chart(fig, 340)
 
     with kanan:
-        with kartu("Status stok"):
-            s = df["status"].value_counts().reindex(["Aman", "Rendah", "Habis"]).fillna(0).reset_index()
+        with kartu("Kondisi stok"):
+            s = df["status"].value_counts().reindex(["Aman", "Menipis", "Habis"]).fillna(0).reset_index()
             s.columns = ["status", "jumlah"]
             fig = px.pie(s, names="status", values="jumlah", hole=0.58, color="status", color_discrete_map=WARNA_STATUS)
             fig.update_traces(textinfo="percent+label", textposition="outside")
@@ -297,17 +297,17 @@ def tab_ringkasan(df: pd.DataFrame):
 
     kiri, kanan = st.columns(2)
     with kiri:
-        with kartu("Total unit per kategori"):
+        with kartu("Stok per kategori"):
             k = df.groupby("kategori", as_index=False)["jumlah_stok"].sum().sort_values("jumlah_stok")
             fig = px.bar(k, x="jumlah_stok", y="kategori", orientation="h", text="jumlah_stok",
-                         labels={"jumlah_stok": "Total unit", "kategori": ""})
+                         labels={"jumlah_stok": "Total stok", "kategori": ""})
             fig.update_traces(texttemplate="%{text:,.0f}", marker_color=PALET[0])
             tampil_chart(fig, 300)
     with kanan:
-        with kartu("Total unit per gudang"):
+        with kartu("Stok per gudang"):
             g = df.groupby("gudang", as_index=False)["jumlah_stok"].sum()
             fig = px.bar(g, x="gudang", y="jumlah_stok", text="jumlah_stok", color="gudang",
-                         labels={"jumlah_stok": "Total unit", "gudang": ""})
+                         labels={"jumlah_stok": "Total stok", "gudang": ""})
             fig.update_traces(texttemplate="%{text:,.0f}")
             fig.update_layout(showlegend=False)
             tampil_chart(fig, 300)
@@ -318,7 +318,7 @@ def tab_gudang_rak(df: pd.DataFrame):
     kiri, kanan = st.columns([1, 1.4])
 
     with kiri:
-        with kartu("Distribusi stok per gudang"):
+        with kartu("Stok di tiap gudang"):
             g = df.groupby("gudang", as_index=False).agg(
                 total_unit=("jumlah_stok", "sum"),
                 sku_kosong=("status", lambda s: int((s == "Habis").sum())),
@@ -330,23 +330,23 @@ def tab_gudang_rak(df: pd.DataFrame):
             fig.update_layout(showlegend=False)
             tampil_chart(fig, 290)
             tampil_df(
-                g.rename(columns={"gudang": "Gudang", "total_unit": "Total unit", "sku_kosong": "SKU kosong", "porsi": "Porsi"}),
+                g.rename(columns={"gudang": "Gudang", "total_unit": "Total stok", "sku_kosong": "Barang habis", "porsi": "Porsi"}),
                 column_config={"Porsi": st.column_config.ProgressColumn("Porsi", format="%.1f%%", min_value=0, max_value=100)},
             )
 
     with kanan:
-        with kartu("Sebaran stok per zona rak (lorong)"):
+        with kartu("Stok per lorong rak"):
             if "letak_rak" not in df.columns or df["letak_rak"].replace("", pd.NA).dropna().empty:
-                st.info("Data lokasi rak (`letak_rak`) belum tersedia pada sumber data ini.")
+                st.info("Data lokasi rak belum tersedia.")
                 return
             r = df.assign(lorong=pd.to_numeric(df["letak_rak"].astype(str).str.extract(r"^[A-Z](\d+)-")[0])).dropna(subset=["lorong"])
             if r.empty:
-                st.info("Tidak ada format kode rak yang cocok (contoh yang diharapkan: A18-2).")
+                st.info("Format kode rak tidak dikenali (contoh yang benar: A18-2).")
                 return
             r["lorong"] = r["lorong"].astype(int)
             z = r.groupby(["lorong", "gudang"], as_index=False)["jumlah_stok"].sum().sort_values("lorong")
             fig = px.bar(z, x="lorong", y="jumlah_stok", color="gudang", barmode="stack",
-                         labels={"lorong": "Lorong", "jumlah_stok": "Total unit", "gudang": "Gudang"})
+                         labels={"lorong": "Lorong", "jumlah_stok": "Total stok", "gudang": "Gudang"})
             fig.update_xaxes(type="category")
             tampil_chart(fig, 330)
 
@@ -354,7 +354,7 @@ def tab_gudang_rak(df: pd.DataFrame):
                 z.groupby("lorong", as_index=False)["jumlah_stok"].sum()
                 .sort_values("jumlah_stok", ascending=False).head(5)
             )
-            st.caption("Lima lorong dengan stok terbanyak")
+            st.caption("5 lorong dengan stok terbanyak")
             cols = st.columns(len(top))
             for c, (_, row) in zip(cols, top.iterrows()):
                 c.metric(f"Lorong {int(row['lorong'])}", f"{int(row['jumlah_stok']):,}")
@@ -363,17 +363,17 @@ def tab_gudang_rak(df: pd.DataFrame):
 # ---------- Tab 3: Stok rendah ----------
 def tab_stok_rendah(df: pd.DataFrame):
     habis = int((df["status"] == "Habis").sum())
-    rendah = int((df["status"] == "Rendah").sum())
+    rendah = int((df["status"] == "Menipis").sum())
     c1, c2, c3 = st.columns(3)
-    c1.metric("Habis (per gudang)", f"{habis:,}")
-    c2.metric("Rendah (per gudang)", f"{rendah:,}")
-    c3.metric("Barang unik bermasalah", f"{df.loc[df['status'] != 'Aman', 'kode_barang'].nunique():,}")
+    c1.metric("Stok habis", f"{habis:,}")
+    c2.metric("Stok menipis", f"{rendah:,}")
+    c3.metric("Barang perlu perhatian", f"{df.loc[df['status'] != 'Aman', 'kode_barang'].nunique():,}")
 
     with st.container(border=True):
         a, b = st.columns([1, 2])
-        pilihan = a.multiselect("Status", ["Habis", "Rendah"], default=["Habis", "Rendah"])
+        pilihan = a.multiselect("Status", ["Habis", "Menipis"], default=["Habis", "Menipis"])
         gudang_opsi = sorted(df["gudang"].unique())
-        gudang_pilih = b.multiselect("Gudang (tabel ini)", gudang_opsi, default=gudang_opsi)
+        gudang_pilih = b.multiselect("Gudang", gudang_opsi, default=gudang_opsi, key="gudang_stok_menipis")
 
         tabel = df[df["status"].isin(pilihan) & df["gudang"].isin(gudang_pilih)].sort_values(["status", "jumlah_stok"])
         tampil_df(
@@ -387,13 +387,13 @@ def tab_stok_rendah(df: pd.DataFrame):
                 "gudang": "Gudang",
                 "letak_rak": "Rak",
                 "jumlah_stok": st.column_config.NumberColumn("Stok", format="%d"),
-                "minimum_stok": st.column_config.NumberColumn("Minimum", format="%d"),
+                "minimum_stok": st.column_config.NumberColumn("Batas minimum", format="%d"),
                 "status": "Status",
-                "hari_sejak_cek": st.column_config.NumberColumn("Hari sejak cek", format="%d"),
+                "hari_sejak_cek": st.column_config.NumberColumn("Hari sejak dicek", format="%d"),
             },
             height=460,
         )
-        st.caption(f"{len(tabel):,} baris ditampilkan")
+        st.caption(f"Menampilkan {len(tabel):,} data")
 
 
 # ---------- Tab 4: Kategori ----------
@@ -415,42 +415,42 @@ def tab_kategori(df: pd.DataFrame):
 
     kiri, kanan = st.columns(2)
     with kiri:
-        with kartu("Komposisi stok (kategori → subkategori)"):
+        with kartu("Porsi stok per kategori"):
             pohon = sub[sub["total_unit"] > 0]
             if pohon.empty:
-                st.info("Tidak ada stok > 0 untuk digambarkan.")
+                st.info("Belum ada barang yang punya stok untuk ditampilkan.")
             else:
                 fig = px.treemap(pohon, path=[px.Constant("Semua"), "kategori", "subkategori"], values="total_unit",
                                  color_discrete_sequence=PALET)
                 fig.update_traces(textinfo="label+value")
                 tampil_chart(fig, 380)
     with kanan:
-        with kartu("Total unit per kategori utama"):
+        with kartu("Stok per kategori"):
             fig = px.bar(utama.sort_values("total_unit"), x="total_unit", y="kategori", orientation="h",
-                         text="total_unit", labels={"total_unit": "Total unit", "kategori": ""})
+                         text="total_unit", labels={"total_unit": "Total stok", "kategori": ""})
             fig.update_traces(texttemplate="%{text:,.0f}", marker_color=PALET[0])
             tampil_chart(fig, 380)
 
     with st.container(border=True):
-        tingkat = st.radio("Tampilkan tabel per", ["Kategori utama", "Subkategori"], horizontal=True)
-        if tingkat == "Kategori utama":
+        tingkat = st.radio("Tampilkan per", ["Kategori", "Subkategori"], horizontal=True)
+        if tingkat == "Kategori":
             tampil_df(
-                utama.rename(columns={"kategori": "Kategori", "total_unit": "Total unit", "jumlah_sku": "Jumlah SKU",
-                                      "sku_aktif": "SKU aktif", "porsi": "Porsi"}),
+                utama.rename(columns={"kategori": "Kategori", "total_unit": "Total stok", "jumlah_sku": "Jumlah jenis barang",
+                                      "sku_aktif": "Jenis barang tersedia", "porsi": "Porsi"}),
                 column_config={"Porsi": st.column_config.ProgressColumn("Porsi", format="%.1f%%", min_value=0, max_value=100)},
             )
         else:
             tampil_df(
                 sub.sort_values(["kategori", "total_unit"], ascending=[True, False]).rename(columns={
-                    "kategori": "Kategori", "subkategori": "Subkategori", "total_unit": "Total unit",
-                    "jumlah_sku": "Jumlah SKU", "sku_aktif": "SKU aktif"}),
+                    "kategori": "Kategori", "subkategori": "Subkategori", "total_unit": "Total stok",
+                    "jumlah_sku": "Jumlah jenis barang", "sku_aktif": "Jenis barang tersedia"}),
             )
 
 
 # ---------- Tab 5: Rekonsiliasi kasir ----------
 def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
     if kasir.empty:
-        st.info("Belum ada file kasir di `data/kasir/` (atau `data_import_kasir.csv`).")
+        st.info("File kasir belum ditemukan. Taruh file CSV kasir di folder `data/kasir/`.")
         return
 
     kasir = kasir.copy()
@@ -469,12 +469,12 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
 
     semua_batch = sorted(kasir["batch"].dropna().unique())
     if not semua_batch:
-        st.info("Tidak ada batch kasir pada periode/kategori yang dipilih.")
+        st.info("Tidak ada data kasir untuk periode dan kategori yang dipilih.")
         return
-    batch_pilih = st.multiselect("Batch yang dibandingkan", semua_batch, default=semua_batch)
+    batch_pilih = st.multiselect("File kasir yang dipakai", semua_batch, default=semua_batch)
     kasir = kasir[kasir["batch"].isin(batch_pilih)]
     if kasir.empty:
-        st.info("Pilih minimal satu batch.")
+        st.info("Pilih minimal satu file kasir.")
         return
 
     stok_clean = stok.copy()
@@ -490,8 +490,8 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
         m["selisih"] = m["stok_kasir"] - m["jumlah_stok"]
 
         merge_str = m["_merge"].astype(str)
-        status = merge_str.map({"both": "Sesuai", "left_only": "Hanya di kasir", "right_only": "Hanya di gudang"})
-        status = status.mask(merge_str.eq("both") & (m["selisih"] != 0), "Berbeda jumlah")
+        status = merge_str.map({"both": "Cocok", "left_only": "Hanya ada di kasir", "right_only": "Hanya ada di gudang"})
+        status = status.mask(merge_str.eq("both") & (m["selisih"] != 0), "Jumlah beda")
         m["status"] = status
         m["batch"] = batch
         detail.append(m)
@@ -499,31 +499,31 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
         cnt = status.value_counts()
         rows.append({
             "batch": batch,
-            "Sesuai": int(cnt.get("Sesuai", 0)),
-            "Berbeda jumlah": int(cnt.get("Berbeda jumlah", 0)),
-            "Hanya di kasir": int(cnt.get("Hanya di kasir", 0)),
-            "Hanya di gudang": int(cnt.get("Hanya di gudang", 0)),
-            "Duplikat (diabaikan)": duplikat,
+            "Cocok": int(cnt.get("Cocok", 0)),
+            "Jumlah beda": int(cnt.get("Jumlah beda", 0)),
+            "Hanya ada di kasir": int(cnt.get("Hanya ada di kasir", 0)),
+            "Hanya ada di gudang": int(cnt.get("Hanya ada di gudang", 0)),
+            "Data ganda (diabaikan)": duplikat,
         })
 
     ringkas = pd.DataFrame(rows)
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Sesuai", f"{ringkas['Sesuai'].sum():,}")
-    c2.metric("Berbeda jumlah", f"{ringkas['Berbeda jumlah'].sum():,}")
-    c3.metric("Hanya di kasir", f"{ringkas['Hanya di kasir'].sum():,}")
-    c4.metric("Hanya di gudang", f"{ringkas['Hanya di gudang'].sum():,}")
+    c1.metric("Cocok", f"{ringkas['Cocok'].sum():,}")
+    c2.metric("Jumlah beda", f"{ringkas['Jumlah beda'].sum():,}")
+    c3.metric("Hanya ada di kasir", f"{ringkas['Hanya ada di kasir'].sum():,}")
+    c4.metric("Hanya ada di gudang", f"{ringkas['Hanya ada di gudang'].sum():,}")
 
-    warna_status = {"Sesuai": "#10B981", "Berbeda jumlah": "#F59E0B",
-                    "Hanya di kasir": "#4F46E5", "Hanya di gudang": "#EF4444"}
+    warna_status = {"Cocok": "#10B981", "Jumlah beda": "#F59E0B",
+                    "Hanya ada di kasir": "#4F46E5", "Hanya ada di gudang": "#EF4444"}
     urutan_status = list(warna_status)
     semua_det = pd.concat(detail, ignore_index=True)
 
     kiri, kanan = st.columns(2)
     with kiri:
-        with kartu("Komposisi hasil rekonsiliasi"):
+        with kartu("Hasil pencocokan"):
             total = ringkas[urutan_status].sum().rename_axis("status").reset_index(name="jumlah")
-            persen_sesuai = total.loc[total["status"] == "Sesuai", "jumlah"].iloc[0] / max(total["jumlah"].sum(), 1) * 100
+            persen_sesuai = total.loc[total["status"] == "Cocok", "jumlah"].iloc[0] / max(total["jumlah"].sum(), 1) * 100
             fig = px.pie(total, names="status", values="jumlah", hole=0.62,
                          color="status", color_discrete_map=warna_status,
                          category_orders={"status": urutan_status})
@@ -531,10 +531,10 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
             fig.add_annotation(text=f"<b>{persen_sesuai:.1f}%</b><br>sesuai", showarrow=False, font_size=18)
             tampil_chart(fig, 340)
     with kanan:
-        with kartu("Sebaran selisih pada barang yang jumlahnya berbeda"):
-            beda = semua_det[semua_det["status"] == "Berbeda jumlah"]
+        with kartu("Seberapa besar selisihnya"):
+            beda = semua_det[semua_det["status"] == "Jumlah beda"]
             if beda.empty:
-                st.success("Tidak ada barang dengan jumlah berbeda.")
+                st.success("Semua barang cocok, tidak ada selisih.")
             else:
                 sebaran = beda.groupby("selisih").size().reset_index(name="jumlah_barang").sort_values("selisih")
                 sebaran["label"] = sebaran["selisih"].map(lambda v: f"{int(v):+d}")
@@ -542,12 +542,12 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
                 fig = px.bar(sebaran, x="label", y="jumlah_barang", color="arah", text="jumlah_barang",
                              color_discrete_map={"Kasir lebih sedikit": "#F59E0B", "Kasir lebih banyak": "#4F46E5"},
                              category_orders={"label": sebaran["label"].tolist()},
-                             labels={"label": "Selisih (stok kasir − stok gudang)", "jumlah_barang": "Jumlah barang"})
+                             labels={"label": "Selisih (stok kasir dikurangi stok gudang)", "jumlah_barang": "Jumlah barang"})
                 fig.update_traces(textposition="outside")
                 tampil_chart(fig, 340)
 
     if len(ringkas) > 1:
-        with kartu("Perbandingan antar batch (porsi %)"):
+        with kartu("Perbandingan antar file kasir (%)"):
             long = ringkas.melt(id_vars="batch", value_vars=urutan_status, var_name="status", value_name="jumlah")
             fig = px.bar(long, x="jumlah", y="batch", color="status", orientation="h", barmode="relative",
                          color_discrete_map=warna_status, category_orders={"status": urutan_status},
@@ -556,38 +556,38 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
             fig.update_xaxes(ticksuffix="%")
             tampil_chart(fig, 120 + 60 * len(ringkas))
 
-    with kartu("Ringkasan per batch"):
-        tampil_df(ringkas)
+    with kartu("Ringkasan per file kasir"):
+        tampil_df(ringkas.rename(columns={"batch": "File kasir"}))
 
     with st.container(border=True):
-        st.markdown("**Detail baris yang tidak sesuai**")
-        det = semua_det[semua_det["status"] != "Sesuai"]
+        st.markdown("**Daftar barang yang tidak cocok**")
+        det = semua_det[semua_det["status"] != "Cocok"]
         a, b = st.columns(2)
         status_pilih = a.multiselect(
-            "Status", ["Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"],
-            default=["Berbeda jumlah", "Hanya di kasir", "Hanya di gudang"],
+            "Status", ["Jumlah beda", "Hanya ada di kasir", "Hanya ada di gudang"],
+            default=["Jumlah beda", "Hanya ada di kasir", "Hanya ada di gudang"],
         )
-        min_selisih = b.number_input("Selisih mutlak minimal", min_value=0, value=0, step=1)
+        min_selisih = b.number_input("Tampilkan selisih minimal", min_value=0, value=0, step=1)
         det = det[det["status"].isin(status_pilih)]
         det = det[det["selisih"].abs().fillna(min_selisih) >= min_selisih]
         det = det.assign(abs_selisih=det["selisih"].abs()).sort_values("abs_selisih", ascending=False)
         tampil_df(
             det[["batch", "kode_barang", "nama_barang_kasir", "stok_kasir", "jumlah_stok", "selisih", "status"]].rename(columns={
-                "batch": "Batch", "kode_barang": "Kode", "nama_barang_kasir": "Nama (kasir)",
+                "batch": "File kasir", "kode_barang": "Kode", "nama_barang_kasir": "Nama (kasir)",
                 "stok_kasir": "Stok kasir", "jumlah_stok": "Stok gudang", "selisih": "Selisih", "status": "Status"}),
             height=420,
         )
     st.caption(
-        "Stok gudang pada rekonsiliasi mengikuti filter gudang dan kategori, "
-        "tetapi tidak dipotong periode agar total stok barang tetap utuh."
+        "Stok gudang yang dibandingkan mengikuti filter gudang dan kategori, "
+        "tapi tidak dibatasi periode supaya total stok tiap barang tetap lengkap."
     )
 
 
 # ---------- Tab 6: Selisih stok (butuh API) ----------
 def tab_selisih(f: dict):
     if not API_URL:
-        st.info("Dataset CSV ini tidak punya data kasus selisih stok. "
-                "Isi API_URL di Secrets untuk menampilkan grafik ini.")
+        st.info("Data selisih stok belum tersedia di file CSV. "
+                "Hubungkan ke API (isi API_URL di Secrets) untuk melihatnya.")
         return
 
     # Diharapkan: data = {per_status: [{status, jumlah}],
@@ -596,14 +596,14 @@ def tab_selisih(f: dict):
     try:
         d = fetch_json("/dashboard/stock-discrepancies")["data"]
     except Exception as e:
-        st.error(f"Gagal mengambil data dari API: {e}")
+        st.error(f"Data selisih belum bisa diambil dari API: {e}")
         return
 
-    st.metric("Total selisih mutlak yang masih terbuka", f"{int(d['selisih_mutlak_terbuka']):,}")
+    st.metric("Total selisih yang belum diselesaikan", f"{int(d['selisih_mutlak_terbuka']):,}")
 
     kiri, kanan = st.columns(2)
     with kiri:
-        with kartu("Kasus per status"):
+        with kartu("Jumlah kasus berdasarkan status"):
             per = pd.DataFrame(d["per_status"])
             fig = px.bar(per, x="status", y="jumlah",
                          category_orders={"status": ["OPEN", "IN_PROGRESS", "RESOLVED"]})
@@ -618,8 +618,8 @@ def tab_selisih(f: dict):
                 st.info("Tidak ada kasus baru pada periode ini.")
             else:
                 tampil_chart(px.line(tren, x="minggu", y="kasus_baru", markers=True), 320)
-    st.caption("Filter periode hanya berlaku untuk tren mingguan. Kasus per status dan "
-               "selisih terbuka adalah kondisi terkini dari API.")
+    st.caption("Filter periode hanya berlaku untuk grafik mingguan. Grafik status dan total selisih "
+               "selalu menampilkan kondisi terbaru dari API.")
 
 
 # ---------- Filter ----------
@@ -633,7 +633,7 @@ def filter_bar(stok: pd.DataFrame) -> dict:
         preset = c1.selectbox(
             "Periode pengecekan",
             ["Semua", "7 hari terakhir", "30 hari terakhir", "90 hari terakhir", "Kustom"],
-            help="Dihitung dari tanggal pengecekan terbaru di data.",
+            help="Dihitung mundur dari tanggal pengecekan terbaru di data.",
         )
         gudang_opsi = sorted(stok["gudang"].dropna().unique()) if "gudang" in stok.columns else []
         gudang = c2.multiselect("Gudang", gudang_opsi, default=gudang_opsi)
@@ -700,7 +700,7 @@ def main():
     f = filter_bar(stok)
 
     if not f["gudang"] or not f["kategori"]:
-        st.warning("Pilih minimal satu gudang dan satu kategori. ")
+        st.warning("Pilih minimal satu gudang dan satu kategori.")
         st.stop()
 
     stok_f = terapkan_filter(stok, f)
@@ -715,21 +715,21 @@ def main():
     st.markdown("".join(f"<span class='chip'>{c}</span>" for c in chips), unsafe_allow_html=True)
 
     if stok_f.empty:
-        st.warning("Tidak ada data stok pada filter yang dipilih. Coba perlebar periode atau ubah kata pencarian.")
+        st.warning("Tidak ada data yang cocok dengan filter. Coba perluas periode atau ganti kata pencarian.")
         st.stop()
 
     df = hitung_status(master, stok_f)
 
     # KPI utama selalu terlihat di atas semua tab
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Total unit", f"{int(df['jumlah_stok'].sum()):,}")
-    k2.metric("Jumlah SKU", f"{df['kode_barang'].nunique():,}")
-    k3.metric("Stok kosong", f"{int((df['status'] == 'Habis').sum()):,}", help="Jumlah baris barang-per-gudang dengan stok 0.")
-    k4.metric("Stok rendah", f"{int((df['status'] == 'Rendah').sum()):,}", help="Stok ≤ minimum stok (dan belum habis).")
-    k5.metric(f"Belum dicek > {BATAS_HARI_CEK} hari", f"{int((df['hari_sejak_cek'] > BATAS_HARI_CEK).sum()):,}")
+    k1.metric("Total stok", f"{int(df['jumlah_stok'].sum()):,}")
+    k2.metric("Jumlah jenis barang", f"{df['kode_barang'].nunique():,}")
+    k3.metric("Stok habis", f"{int((df['status'] == 'Habis').sum()):,}", help="Barang dengan stok 0, dihitung per gudang.")
+    k4.metric("Stok menipis", f"{int((df['status'] == 'Menipis').sum()):,}", help="Stok sudah di batas minimum atau kurang, tapi belum habis.")
+    k5.metric(f"Lama tak dicek (> {BATAS_HARI_CEK} hari)", f"{int((df['hari_sejak_cek'] > BATAS_HARI_CEK).sum()):,}")
 
     t1, t2, t3, t4, t5, t6 = st.tabs([
-        "Ringkasan", "Gudang & Rak", "Stok Rendah", "Kategori", "Rekonsiliasi Kasir", "Selisih Stok",
+        "Ringkasan", "Gudang & Rak", "Stok Menipis", "Kategori", "Cocokkan dengan Kasir", "Selisih Stok",
     ])
     with t1:
         tab_ringkasan(df)
