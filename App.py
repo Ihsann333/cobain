@@ -1265,7 +1265,7 @@ def main():
         st.session_state["jwt_token_input"] = token_awal
 
     judul, tombol = st.columns([3, 1])
-    judul.title("📦 Dashboard Stok AkutuStocks")
+    judul.title("Dashboard Stok AkutuStocks")
     if tombol.button("Muat ulang data"):
         st.cache_data.clear()
         st.rerun()
