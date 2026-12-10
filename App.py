@@ -1,13 +1,20 @@
+import os
 import re
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
+
+try:
+    import psycopg2
+    import psycopg2.extras
+except ImportError:
+    psycopg2 = None
 
 st.set_page_config(
     page_title="AkutuStocks · Dashboard Stok",
-    page_icon="📦",
     layout="wide",
 )
 
@@ -17,6 +24,109 @@ TODAY = pd.Timestamp.today().normalize()
 BATAS_HARI_CEK = 30
 PALET = ["#4F46E5", "#06B6D4", "#F59E0B", "#10B981", "#EF4444", "#8B5CF6", "#EC4899", "#64748B"]
 WARNA_STATUS = {"Aman": "#10B981", "Menipis": "#F59E0B", "Habis": "#EF4444"}
+
+
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        val = st.secrets.get(key, "")
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    return os.getenv(key, default).strip()
+
+
+DEFAULT_API_URL = "http://localhost:3000/api/v1"
+API_URL = _get_secret_or_env("API_URL", DEFAULT_API_URL) or DEFAULT_API_URL
+
+# Endpoint data selisih di backend. Ganti kalau nama route-nya berbeda.
+# Bisa diisi beberapa route dipisah koma, mis. "/stock-discrepancies,/discrepancies".
+ENDPOINT_SELISIH = _get_secret_or_env("ENDPOINT_SELISIH", "/discrepancies") or "/discrepancies"
+ENDPOINT_SELISIH_KANDIDAT = [e.strip() for e in ENDPOINT_SELISIH.split(",") if e.strip()] + [
+    "/stock-discrepancies", "/discrepancy", "/stock-counts/discrepancies",
+    "/imports/discrepancies", "/reports/discrepancies",
+]
+
+STOK_KOLOM = [
+    "kode_barang", "nama_barang", "kategori", "subkategori", "gudang",
+    "letak_rak", "jumlah_stok", "tanggal_pengecekan_terakhir",
+]
+
+
+def _get_db_url() -> str:
+    return _get_secret_or_env("DATABASE_URL", "")
+
+
+def _get_default_api_token() -> str:
+    return _get_secret_or_env("API_TOKEN", "") or _get_secret_or_env("DEFAULT_JWT_TOKEN", "")
+
+
+
+def _ambil_token_otomatis() -> tuple[str, str]:
+    # Prioritaskan tiket dari frontend React.
+    ticket = st.query_params.get("ticket", "")
+
+    if isinstance(ticket, list):
+        ticket = ticket[0] if ticket else ""
+
+    if isinstance(ticket, str) and ticket.strip():
+        ticket = ticket.strip()
+
+        # Hapus tiket dari URL agar tidak digunakan ulang.
+        if "ticket" in st.query_params:
+            del st.query_params["ticket"]
+
+        try:
+            response = requests.post(
+                f"{API_URL.rstrip('/')}/auth/streamlit-ticket/exchange",
+                json={"ticket": ticket},
+                timeout=10,
+            )
+            response.raise_for_status()
+
+            payload = response.json()
+            token = payload.get("data", {}).get("token", "")
+
+            if not payload.get("success") or not token:
+                raise ValueError("Backend tidak memberikan JWT.")
+
+            st.session_state["jwt_token"] = token
+            st.session_state["jwt_token_input"] = token
+            st.session_state.pop("streamlit_ticket_error", None)
+
+            return token, "tiket dari website"
+
+        except Exception as exc:
+            st.session_state["jwt_token"] = ""
+            st.session_state["jwt_token_input"] = ""
+            st.session_state["streamlit_ticket_error"] = (
+                f"Gagal menghubungkan tiket Streamlit: {exc}"
+            )
+            return "", ""
+
+    # Dukungan token melalui URL lama.
+    for param_key in ("token", "jwt", "access_token"):
+        raw_param = st.query_params.get(param_key)
+
+        if isinstance(raw_param, list):
+            raw_param = raw_param[0] if raw_param else ""
+
+        if isinstance(raw_param, str) and raw_param.strip():
+            tok = raw_param.strip()
+            st.session_state["jwt_token"] = tok
+            st.session_state["jwt_token_input"] = tok
+            return tok, "otomatis dari URL"
+
+    if st.session_state.get("jwt_token", "").strip():
+        return st.session_state["jwt_token"].strip(), "sesi aktif"
+
+    default_tok = _get_default_api_token()
+    if default_tok:
+        st.session_state["jwt_token"] = default_tok
+        st.session_state["jwt_token_input"] = default_tok
+        return default_tok, "otomatis dari konfigurasi server"
+
+    return "", ""
 
 
 # ---------- Helper tampilan ----------
@@ -60,11 +170,7 @@ def to_naive_dt(series: pd.Series) -> pd.Series:
 
 
 def pecah_kategori(nilai) -> tuple[str, str]:
-    """Pecah isi kolom `kategori` menjadi (kategori utama, subkategori).
-
-    Dua kata pertama = kategori utama, sisanya = subkategori.
-    Nama dua kata atau kurang dianggap kategori utama tanpa subkategori.
-    """
+    """Dua kata pertama = kategori utama, sisanya = subkategori."""
     if nilai is None or pd.isna(nilai):
         return "Tanpa kategori", "Umum"
     teks = " ".join(str(nilai).split())
@@ -77,11 +183,37 @@ def pecah_kategori(nilai) -> tuple[str, str]:
 
 
 def tambah_kolom_kategori(df: pd.DataFrame, kolom_sumber: str) -> pd.DataFrame:
-    hasil = df[kolom_sumber].map(pecah_kategori)
     df = df.copy()
+    if df.empty:
+        df["subkategori"] = pd.Series(dtype=str)
+        return df
+    hasil = df[kolom_sumber].map(pecah_kategori)
     df["kategori"] = hasil.str[0]
     df["subkategori"] = hasil.str[1]
     return df
+
+
+def _kunci_gudang(v) -> str:
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _extract_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        data = payload.get("data", payload)
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in (
+                "items", "rows", "products", "warehouses", "stocks",
+                "stockCounts", "stock_counts", "discrepancies", "imports", "batches",
+            ):
+                if isinstance(data.get(key), list):
+                    return data[key]
+    return []
 
 
 def cari_file(nama: str):
@@ -92,6 +224,221 @@ def cari_file(nama: str):
     return None
 
 
+# ---------- Akses API & Database ----------
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_api(endpoint: str, token: str):
+    if not API_URL or not token.strip():
+        return None, "Token JWT belum diisi."
+    headers = {"Authorization": f"Bearer {token.strip()}"}
+    try:
+        res = requests.get(f"{API_URL.rstrip('/')}{endpoint}", headers=headers, timeout=10)
+        res.raise_for_status()
+        return res.json(), None
+    except Exception as exc:
+        return None, str(exc)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def query_db(sql: str, params: tuple = ()):
+    db_url = _get_db_url()
+    if not db_url:
+        return None, "DATABASE_URL belum diatur."
+    if psycopg2 is None:
+        return None, "Modul psycopg2 belum terpasang."
+    try:
+        conn = psycopg2.connect(db_url, connect_timeout=10)
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+            return [dict(r) for r in rows], None
+        finally:
+            conn.close()
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _query_selisih_db() -> tuple[pd.DataFrame, str | None]:
+    """Gabungan selisih dari import (discrepancies) dan stock opname (stock_count_discrepancies)."""
+    frames = []
+    errors = []
+
+    rows_import, err_import = query_db(
+        """
+        SELECT
+            COALESCE(p.code, d.product_id::text) AS product_id,
+            d.warehouse_id,
+            d.qty_system,
+            d.qty_import,
+            d.difference,
+            d.status,
+            d.created_at,
+            'Import' AS sumber
+        FROM public.discrepancies d
+        LEFT JOIN public.products p ON p.id = d.product_id
+        """
+    )
+    if err_import:
+        errors.append(err_import)
+    elif rows_import:
+        frames.append(pd.DataFrame(rows_import))
+
+    rows_count, err_count = query_db(
+        """
+        SELECT
+            COALESCE(p.code, sc.product_id::text) AS product_id,
+            sc.warehouse_id,
+            sc.qty_system,
+            sc.qty_physical AS qty_import,
+            sc.difference,
+            scd.status,
+            scd.created_at,
+            'Stock count' AS sumber
+        FROM public.stock_count_discrepancies scd
+        JOIN public.stock_counts sc ON sc.id = scd.stock_count_id
+        LEFT JOIN public.products p ON p.id = sc.product_id
+        """
+    )
+    if err_count:
+        errors.append(err_count)
+    elif rows_count:
+        frames.append(pd.DataFrame(rows_count))
+
+    err = " | ".join(dict.fromkeys(e.strip() for e in errors)) or None
+    if not frames:
+        return pd.DataFrame(), err
+    df = pd.concat(frames, ignore_index=True)
+    return df.sort_values("created_at", ascending=False, na_position="last").reset_index(drop=True), err
+
+
+def _normalize_from_db():
+    """Return (master, stok, peta_gudang, selisih_df, error)."""
+    prod_rows, prod_err = query_db(
+        """
+        SELECT
+            COALESCE(p.code, p.id::text) AS kode_barang,
+            COALESCE(p.name, '(tanpa nama)') AS nama_barang,
+            COALESCE(p.category, 'Tanpa kategori') AS kategori,
+            COALESCE(p.min_stock, 0) AS minimum_stok
+        FROM public.products p
+        """
+    )
+    if prod_err:
+        return None, None, {}, pd.DataFrame(), f"Koneksi DB gagal ({prod_err})."
+
+    wh_rows, _ = query_db("SELECT id, name FROM public.warehouses")
+    wh_map = {}
+    for w in (wh_rows or []):
+        if w.get("id") is not None:
+            wh_map[str(w["id"])] = w.get("name") or f"Gudang {w['id']}"
+
+    stock_rows, _ = query_db(
+        """
+        SELECT
+            COALESCE(p.code, s.product_id::text) AS kode_barang,
+            COALESCE(p.name, '(tanpa nama)') AS nama_barang,
+            COALESCE(p.category, 'Tanpa kategori') AS kategori,
+            COALESCE(w.name, 'Gudang ' || COALESCE(s.warehouse_id::text, '')) AS gudang,
+            COALESCE(s.rack_location, '') AS letak_rak,
+            COALESCE(s.quantity, 0) AS jumlah_stok,
+            COALESCE(s.last_checked_at, s.updated_at) AS tanggal_pengecekan_terakhir
+        FROM public.stocks s
+        LEFT JOIN public.products p ON p.id = s.product_id
+        LEFT JOIN public.warehouses w ON w.id = s.warehouse_id
+        """
+    )
+
+    disc_df, _ = _query_selisih_db()
+
+    master_df = pd.DataFrame(prod_rows or []).drop_duplicates("kode_barang")
+    stok_df = pd.DataFrame(stock_rows or [])
+    if not stok_df.empty:
+        stok_df["tanggal_pengecekan_terakhir"] = to_naive_dt(stok_df["tanggal_pengecekan_terakhir"])
+    return master_df, stok_df, wh_map, disc_df, None
+
+
+def _normalize_from_api(token: str):
+    """Return (master, stok, peta_gudang, error)."""
+    prod_raw, prod_err = fetch_api("/products", token)
+    wh_raw, wh_err = fetch_api("/warehouses", token)
+
+    if prod_err and wh_err:
+        return None, None, {}, f"API tidak dapat diakses ({prod_err}). Memakai CSV lokal."
+
+    products = _extract_list(prod_raw)
+    warehouses = _extract_list(wh_raw)
+    if not products:
+        return None, None, {}, "Endpoint /products kosong atau belum mengembalikan daftar produk."
+
+    wh_map = {}
+    for w in warehouses:
+        wid = w.get("id") or w.get("warehouse_id") or w.get("id_gudang")
+        wname = w.get("name") or w.get("warehouse_name") or w.get("nama_gudang")
+        if wid is not None:
+            wh_map[str(wid)] = wname or f"Gudang {wid}"
+
+    master_rows, stock_rows = [], []
+    for p in products:
+        pid = p.get("id") or p.get("product_id")
+        kode = str(p.get("sku") or p.get("kode_barang") or p.get("code") or pid or "")
+        nama = str(p.get("name") or p.get("nama_barang") or "(tanpa nama)")
+        kategori = str(
+            p.get("category_name")
+            or p.get("kategori")
+            or (p.get("category", {}).get("name") if isinstance(p.get("category"), dict) else None)
+            or p.get("category_id")
+            or "Tanpa kategori"
+        )
+        min_stok = pd.to_numeric(
+            p.get("min_stock") if p.get("min_stock") is not None else p.get("minimum_stok", 0),
+            errors="coerce",
+        )
+        min_stok = 0 if pd.isna(min_stok) else min_stok
+        master_rows.append({"kode_barang": kode, "nama_barang": nama,
+                            "kategori": kategori, "minimum_stok": min_stok})
+
+        nested = p.get("stocks") or p.get("inventories") or p.get("warehouse_stocks")
+        if isinstance(nested, list) and nested:
+            for s in nested:
+                wid = str(s.get("warehouse_id") or s.get("id_gudang") or "")
+                gudang_label = (
+                    s.get("warehouse_name") or wh_map.get(wid)
+                    or (f"Gudang {wid}" if wid else "Gudang Utama")
+                )
+                qty = pd.to_numeric(
+                    s.get("quantity") if s.get("quantity") is not None else s.get("jumlah_stok", 0),
+                    errors="coerce",
+                )
+                tgl = s.get("last_checked_at") or s.get("tanggal_pengecekan_terakhir") or s.get("updated_at")
+                rak = s.get("rack_location") or s.get("letak_rak") or ""
+                stock_rows.append({
+                    "kode_barang": kode, "nama_barang": nama, "kategori": kategori,
+                    "gudang": gudang_label, "letak_rak": str(rak),
+                    "jumlah_stok": 0 if pd.isna(qty) else qty,
+                    "tanggal_pengecekan_terakhir": tgl,
+                })
+        else:
+            qty = pd.to_numeric(
+                p.get("total_stock") if p.get("total_stock") is not None else p.get("jumlah_stok", 0),
+                errors="coerce",
+            )
+            tgl = p.get("last_checked_at") or p.get("tanggal_pengecekan_terakhir") or p.get("updated_at")
+            rak = p.get("rack_location") or p.get("letak_rak") or ""
+            stock_rows.append({
+                "kode_barang": kode, "nama_barang": nama, "kategori": kategori,
+                "gudang": p.get("warehouse_name") or "Semua Gudang", "letak_rak": str(rak),
+                "jumlah_stok": 0 if pd.isna(qty) else qty,
+                "tanggal_pengecekan_terakhir": tgl,
+            })
+
+    master_df = pd.DataFrame(master_rows).drop_duplicates("kode_barang")
+    stok_df = pd.DataFrame(stock_rows)
+    if not stok_df.empty:
+        stok_df["tanggal_pengecekan_terakhir"] = to_naive_dt(stok_df["tanggal_pengecekan_terakhir"])
+    return master_df, stok_df, wh_map, None
+
+
+# ---------- Akses CSV lokal (dipakai kalau token & DB tidak dipakai / gagal) ----------
 @st.cache_data(ttl=60, show_spinner=False)
 def read_csv(path: str) -> pd.DataFrame:
     return pd.read_csv(path, encoding="utf-8-sig")
@@ -104,10 +451,8 @@ def load_local():
 
     if master_path is None or stok_path is None:
         master_empty = pd.DataFrame(columns=["kode_barang", "nama_barang", "id_kategori", "minimum_stok"])
-        stok_empty = pd.DataFrame(columns=[
-            "kode_barang", "id_gudang", "gudang", "letak_rak",
-            "jumlah_stok", "tanggal_pengecekan_terakhir",
-        ])
+        stok_empty = pd.DataFrame(columns=["kode_barang", "id_gudang", "gudang", "letak_rak",
+                                           "jumlah_stok", "tanggal_pengecekan_terakhir"])
         return master_empty, stok_empty
 
     master = read_csv(str(master_path))
@@ -119,10 +464,65 @@ def load_local():
 
 
 @st.cache_data(ttl=60, show_spinner=False)
+def load_kasir_db() -> pd.DataFrame:
+    """Data kasir dari tabel import_items + import_batches di database."""
+    cols = ["batch", "kode_barang", "nama_barang_kasir", "stok_kasir", "kategori_raw"]
+    if not _get_db_url():
+        return pd.DataFrame(columns=cols)
+
+    items, err = query_db(
+        """
+        SELECT
+            i.batch_id::text AS batch_id,
+            COALESCE(i.product_code, p.code) AS kode_barang,
+            COALESCE(i.product_name, p.name) AS nama_barang_kasir,
+            i.qty_import AS stok_kasir,
+            p.category AS kategori_raw
+        FROM public.import_items i
+        LEFT JOIN public.products p ON p.id = i.product_id
+        """
+    )
+    if err or not items:
+        return pd.DataFrame(columns=cols)
+
+    batches, _ = query_db("SELECT * FROM public.import_batches")
+    label = {}
+    for b in (batches or []):
+        bid = str(b.get("id"))
+        nama = next((str(b[k]) for k in ("file_name", "filename", "original_name", "name", "title", "source_file")
+                     if b.get(k)), "")
+        tgl = pd.to_datetime(b.get("created_at"), errors="coerce", utc=True)
+        tgl_txt = "" if pd.isna(tgl) else tgl.strftime("%Y-%m-%d")
+        if not nama:
+            nama = "Batch " + bid[:8]
+        if tgl_txt and not re.search(r"\d{4}[-_]?\d{2}[-_]?\d{2}", nama):
+            nama = f"{nama} {tgl_txt}"
+        label[bid] = nama
+    # nama batch yang kembar dibedakan dengan potongan id
+    nilai = list(label.values())
+    for bid, nama in list(label.items()):
+        if nilai.count(nama) > 1:
+            label[bid] = f"{nama} ({bid[:6]})"
+
+    df = pd.DataFrame(items)
+    df["batch"] = df["batch_id"].map(label).fillna(df["batch_id"].str[:8].radd("Batch "))
+    df["kode_barang"] = df["kode_barang"].astype(str).str.strip()
+    return tambah_kolom_kategori(df[cols], "kategori_raw")
+
+
 def load_kasir() -> pd.DataFrame:
+    """Kasir: database dulu, kalau kosong/gagal pakai CSV lokal."""
+    df = load_kasir_db()
+    return df if not df.empty else load_kasir_csv()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_kasir_csv() -> pd.DataFrame:
     cols = ["batch", "kode_barang", "nama_barang_kasir", "stok_kasir", "kategori_raw"]
     files = {}
-    for pola_folder, pola in ((DATA_DIR / "kasir", "*.csv"), (DATA_DIR, "data_import_kasir*.csv"), (APP_DIR, "data_import_kasir*.csv")):
+    for pola_folder, pola in ((DATA_DIR / "kasir", "*.csv"),
+                              (DATA_DIR, "data_import_kasir*.csv"),
+                              (APP_DIR, "data_import_kasir*.csv")):
         if pola_folder.exists():
             for f in pola_folder.glob(pola):
                 files[f.resolve()] = f
@@ -145,40 +545,22 @@ def load_kasir() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_selisih() -> pd.DataFrame:
-    """Baca file discrepancies (yang punya kolom difference & status) dari data/ atau folder app."""
+def load_selisih_csv_raw() -> pd.DataFrame:
+    """Baca file discrepancies CSV lokal (data/ atau folder app), mentah."""
     files = {}
     for folder in (DATA_DIR, APP_DIR):
         if folder.exists():
             for f in folder.glob("*discrepanc*.csv"):
                 files[f.resolve()] = f
-
     frames = []
     for f in sorted(files.values()):
         df = read_csv(str(f))
-        # file stock_count_discrepancies tidak punya kolom difference, jadi otomatis dilewati
         if {"difference", "status", "product_id"} <= set(df.columns):
             frames.append(df)
-    if not frames:
-        return pd.DataFrame()
-
-    s = pd.concat(frames, ignore_index=True)
-    s["difference"] = pd.to_numeric(s["difference"], errors="coerce").fillna(0).astype(int)
-    s["status"] = s["status"].fillna("UNKNOWN").astype(str).str.strip().str.upper()
-    s["kode_barang"] = s["product_id"].astype(str).str.strip()
-
-    wid = pd.to_numeric(
-        s["warehouse_id"] if "warehouse_id" in s.columns else pd.Series(pd.NA, index=s.index),
-        errors="coerce",
-    )
-    s["gudang"] = wid.map(lambda v: f"Gudang {int(v)}" if pd.notna(v) else "Tanpa gudang")
-    s["dibuat"] = to_naive_dt(s["created_at"]) if "created_at" in s.columns else pd.NaT
-    s["abs_selisih"] = s["difference"].abs()
-    return s
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def bangun_master_csv(master_csv: pd.DataFrame, kasir: pd.DataFrame) -> pd.DataFrame:
-    """Gabungkan master barang dengan kolom `kategori` dari data kasir."""
     kolom = ["kode_barang", "nama_barang", "kategori", "subkategori", "minimum_stok"]
     if master_csv.empty or "kode_barang" not in master_csv.columns:
         return pd.DataFrame(columns=kolom)
@@ -191,7 +573,6 @@ def bangun_master_csv(master_csv: pd.DataFrame, kasir: pd.DataFrame) -> pd.DataF
     )
     m["kategori_raw"] = m["kode_barang"].map(peta_kode)
 
-    # Barang yang tidak ada di kasir: pinjam nama kategori dari barang lain dengan id_kategori sama
     if "id_kategori" in m.columns:
         peta_id = (
             m.dropna(subset=["kategori_raw"]).drop_duplicates("id_kategori")
@@ -203,6 +584,113 @@ def bangun_master_csv(master_csv: pd.DataFrame, kasir: pd.DataFrame) -> pd.DataF
     return m[kolom]
 
 
+def ambil_data(token: str):
+    """Return (master, stok, peta_gudang, selisih_db, sumber, catatan)."""
+    catatan = None
+    if token:
+        m_api, s_api, peta, err = _normalize_from_api(token)
+        if m_api is not None and s_api is not None and not s_api.empty:
+            m = tambah_kolom_kategori(m_api, "kategori")
+            s = tambah_kolom_kategori(s_api, "kategori")
+            return m, s, peta, pd.DataFrame(), f"API backend ({API_URL})", None
+        catatan = err or "API tidak mengembalikan data stok."
+
+    if _get_db_url():
+        m_db, s_db, peta_db, disc_db, err_db = _normalize_from_db()
+        if err_db is None and s_db is not None and not s_db.empty:
+            m = tambah_kolom_kategori(m_db if m_db is not None and not m_db.empty else pd.DataFrame(columns=["kode_barang", "nama_barang", "kategori", "minimum_stok"]), "kategori")
+            s = tambah_kolom_kategori(s_db, "kategori")
+            return m, s, peta_db, disc_db, "Database Supabase (PostgreSQL)", None
+        if err_db and not catatan:
+            catatan = err_db
+
+    m_csv, s_csv = load_local()
+    m = bangun_master_csv(m_csv, load_kasir())
+    s = s_csv.copy()
+    if s.empty:
+        s = pd.DataFrame(columns=STOK_KOLOM)
+    else:
+        if not m.empty:
+            s = s.merge(m[["kode_barang", "nama_barang", "kategori", "subkategori"]], on="kode_barang", how="left")
+        for kol, isi in (("nama_barang", "(tanpa nama)"), ("kategori", "Tanpa kategori"), ("subkategori", "Umum")):
+            if kol not in s.columns:
+                s[kol] = isi
+            else:
+                s[kol] = s[kol].fillna(isi)
+    return m, s, {}, pd.DataFrame(), "File CSV lokal", catatan
+
+
+# ---------- Selisih: dari API, DB, atau CSV ----------
+def normalisasi_selisih(d: pd.DataFrame, peta_gudang: dict) -> pd.DataFrame:
+    if d.empty:
+        return pd.DataFrame()
+    d = d.rename(columns={"selisih": "difference", "qty_difference": "difference"})
+    if not {"difference", "status", "product_id"} <= set(d.columns):
+        return pd.DataFrame()
+
+    s = d.copy()
+    s["difference"] = pd.to_numeric(s["difference"], errors="coerce").fillna(0).astype(int)
+    s["status"] = s["status"].fillna("UNKNOWN").astype(str).str.strip().str.upper()
+    s["kode_barang"] = s["product_id"].astype(str).str.strip()
+    if "warehouse_id" in s.columns:
+        s["gudang"] = s["warehouse_id"].map(
+            lambda v: "Tanpa gudang" if pd.isna(v)
+            else peta_gudang.get(_kunci_gudang(v), f"Gudang {_kunci_gudang(v)}")
+        )
+    else:
+        s["gudang"] = "Tanpa gudang"
+    if "created_at" in s.columns:
+        s["dibuat"] = to_naive_dt(s["created_at"])
+    else:
+        s["dibuat"] = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    s["abs_selisih"] = s["difference"].abs()
+    return s
+
+
+def load_selisih(token: str, peta_gudang: dict, selisih_db: pd.DataFrame | None = None):
+    """Return (data_selisih, catatan). Urutan: API -> DB -> CSV lokal."""
+    err_api = None
+    if token:
+        for ep in dict.fromkeys(ENDPOINT_SELISIH_KANDIDAT):
+            raw, err = fetch_api(ep, token)
+            if not err:
+                s = normalisasi_selisih(pd.DataFrame(_extract_list(raw)), peta_gudang)
+                if not s.empty:
+                    return s, None
+                err_api = f"Data selisih dari API ({ep}) kosong, atau nama kolomnya belum cocok."
+                break
+            if err_api is None:
+                err_api = f"Selisih dari API ({ep}) gagal diambil: {err}"
+            if "404" not in err:      # selain 404 (token salah, server mati) tidak perlu coba route lain
+                break
+
+    # Cadangan 1: tabel selisih di database
+    err_db = None
+    kandidat_db = selisih_db if selisih_db is not None else pd.DataFrame()
+    if kandidat_db.empty:
+        if _get_db_url():
+            kandidat_db, err_db = _query_selisih_db()
+        else:
+            err_db = "DATABASE_URL belum terbaca (cek .streamlit/secrets.toml di folder tempat streamlit dijalankan)."
+    if not kandidat_db.empty:
+        s_db = normalisasi_selisih(kandidat_db, peta_gudang)
+        if not s_db.empty:
+            return s_db, None
+    elif psycopg2 is None and _get_db_url():
+        err_db = "Modul psycopg2 belum terpasang (pip install psycopg2-binary)."
+
+    # Cadangan 2: CSV lokal
+    s_csv = normalisasi_selisih(load_selisih_csv_raw(), {})
+    if not s_csv.empty:
+        return s_csv, None
+
+    if err_api or err_db:
+        bagian = [b for b in (err_api, f"Database: {err_db}" if err_db else None) if b]
+        return pd.DataFrame(), " ".join(bagian)
+    return pd.DataFrame(), None
+
+
+# ---------- Logika data ----------
 def parse_batch_date(nama: str):
     m = re.search(r"(\d{4})[-_]?(\d{2})[-_]?(\d{2})", nama)
     if not m:
@@ -236,12 +724,12 @@ def terapkan_filter(stok: pd.DataFrame, f: dict, dengan_periode: bool = True) ->
 
 
 def hitung_status(master: pd.DataFrame, stok: pd.DataFrame) -> pd.DataFrame:
-    """Tambahkan minimum_stok, status (Aman/Menipis/Habis) dan hari_sejak_cek ke data stok."""
     df = stok.copy()
     df["jumlah_stok"] = pd.to_numeric(df["jumlah_stok"], errors="coerce").fillna(0)
     df = df.drop(columns=["minimum_stok"], errors="ignore")
     if not master.empty and {"kode_barang", "minimum_stok"} <= set(master.columns):
-        df = df.merge(master[["kode_barang", "minimum_stok"]].drop_duplicates("kode_barang"), on="kode_barang", how="left")
+        df = df.merge(master[["kode_barang", "minimum_stok"]].drop_duplicates("kode_barang"),
+                      on="kode_barang", how="left")
     if "minimum_stok" not in df.columns:
         df["minimum_stok"] = 0
     df["minimum_stok"] = pd.to_numeric(df["minimum_stok"], errors="coerce").fillna(0)
@@ -275,7 +763,8 @@ def tab_ringkasan(df: pd.DataFrame):
         with kartu("Kondisi stok"):
             s = df["status"].value_counts().reindex(["Aman", "Menipis", "Habis"]).fillna(0).reset_index()
             s.columns = ["status", "jumlah"]
-            fig = px.pie(s, names="status", values="jumlah", hole=0.58, color="status", color_discrete_map=WARNA_STATUS)
+            fig = px.pie(s, names="status", values="jumlah", hole=0.58, color="status",
+                         color_discrete_map=WARNA_STATUS)
             fig.update_traces(textinfo="percent")
             tampil_chart(fig, 340, legend=True)
 
@@ -315,7 +804,8 @@ def tab_gudang_rak(df: pd.DataFrame):
             tampil_df(
                 g.rename(columns={"gudang": "Gudang", "total_unit": "Total stok",
                                   "sku_kosong": "Barang habis", "porsi": "Porsi"}),
-                column_config={"Porsi": st.column_config.ProgressColumn("Porsi", format="%.1f%%", min_value=0, max_value=100)},
+                column_config={"Porsi": st.column_config.ProgressColumn("Porsi", format="%.1f%%",
+                                                                       min_value=0, max_value=100)},
             )
 
     with kanan:
@@ -323,7 +813,8 @@ def tab_gudang_rak(df: pd.DataFrame):
             if "letak_rak" not in df.columns or df["letak_rak"].replace("", pd.NA).dropna().empty:
                 st.info("Data lokasi rak belum tersedia.")
                 return
-            r = df.assign(lorong=pd.to_numeric(df["letak_rak"].astype(str).str.extract(r"^[A-Z](\d+)-")[0])).dropna(subset=["lorong"])
+            r = df.assign(lorong=pd.to_numeric(
+                df["letak_rak"].astype(str).str.extract(r"^[A-Z](\d+)-")[0])).dropna(subset=["lorong"])
             if r.empty:
                 st.info("Format kode rak tidak dikenali (contoh yang benar: A18-2).")
                 return
@@ -401,8 +892,8 @@ def tab_kategori(df: pd.DataFrame):
             if pohon.empty:
                 st.info("Belum ada barang yang punya stok untuk ditampilkan.")
             else:
-                fig = px.treemap(pohon, path=[px.Constant("Semua"), "kategori", "subkategori"], values="total_unit",
-                                 color_discrete_sequence=PALET)
+                fig = px.treemap(pohon, path=[px.Constant("Semua"), "kategori", "subkategori"],
+                                 values="total_unit", color_discrete_sequence=PALET)
                 fig.update_traces(textinfo="label+value")
                 tampil_chart(fig, 380, legend=False)
     with kanan:
@@ -417,9 +908,10 @@ def tab_kategori(df: pd.DataFrame):
         tingkat = st.radio("Tampilkan per", ["Kategori", "Subkategori"], horizontal=True)
         if tingkat == "Kategori":
             tampil_df(
-                utama.rename(columns={"kategori": "Kategori", "total_unit": "Total stok", "jumlah_sku": "Jenis barang",
-                                      "sku_aktif": "Tersedia", "porsi": "Porsi"}),
-                column_config={"Porsi": st.column_config.ProgressColumn("Porsi", format="%.1f%%", min_value=0, max_value=100)},
+                utama.rename(columns={"kategori": "Kategori", "total_unit": "Total stok",
+                                      "jumlah_sku": "Jenis barang", "sku_aktif": "Tersedia", "porsi": "Porsi"}),
+                column_config={"Porsi": st.column_config.ProgressColumn("Porsi", format="%.1f%%",
+                                                                       min_value=0, max_value=100)},
             )
         else:
             tampil_df(
@@ -432,7 +924,8 @@ def tab_kategori(df: pd.DataFrame):
 # ---------- Tab 5: Rekonsiliasi kasir ----------
 def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
     if kasir.empty:
-        st.info("File kasir belum ditemukan. Taruh file CSV kasir di folder `data/kasir/`.")
+        st.info("Data kasir belum ditemukan. Pastikan `DATABASE_URL` terisi dan tabel `import_items` berisi data, "
+                "atau taruh file CSV kasir di folder `data/kasir/`.")
         return
 
     kasir = kasir.copy()
@@ -472,7 +965,8 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
         m["selisih"] = m["stok_kasir"] - m["jumlah_stok"]
 
         merge_str = m["_merge"].astype(str)
-        status = merge_str.map({"both": "Cocok", "left_only": "Hanya ada di kasir", "right_only": "Hanya ada di gudang"})
+        status = merge_str.map({"both": "Cocok", "left_only": "Hanya ada di kasir",
+                                "right_only": "Hanya ada di gudang"})
         status = status.mask(merge_str.eq("both") & (m["selisih"] != 0), "Jumlah beda")
         m["status"] = status
         m["batch"] = batch
@@ -490,7 +984,6 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
 
     ringkas = pd.DataFrame(rows)
 
-    # Label metric dipendekkan supaya tidak terpotong
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Cocok", f"{ringkas['Cocok'].sum():,}")
     c2.metric("Beda jumlah", f"{ringkas['Jumlah beda'].sum():,}")
@@ -513,21 +1006,57 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
             fig.update_traces(textinfo="value", sort=False)
             fig.add_annotation(text=f"<b>{persen_sesuai:.1f}%</b><br>sesuai", showarrow=False, font_size=16)
             tampil_chart(fig, 340, legend=True)
+
     with kanan:
         with kartu("Seberapa besar selisihnya"):
             beda = semua_det[semua_det["status"] == "Jumlah beda"]
-            if beda.empty:
-                st.success("Semua barang cocok, tidak ada selisih.")
+            hanya_kasir = semua_det[semua_det["status"] == "Hanya ada di kasir"]
+            hanya_gudang = semua_det[semua_det["status"] == "Hanya ada di gudang"]
+
+            if beda.empty and hanya_kasir.empty and hanya_gudang.empty:
+                st.success("Semua barang cocok dan jumlah stok sesuai.")
             else:
-                sebaran = beda.groupby("selisih").size().reset_index(name="jumlah_barang").sort_values("selisih")
-                sebaran["label"] = sebaran["selisih"].map(lambda v: f"{int(v):+d}")
-                sebaran["arah"] = sebaran["selisih"].map(lambda v: "Kasir lebih sedikit" if v < 0 else "Kasir lebih banyak")
-                fig = px.bar(sebaran, x="label", y="jumlah_barang", color="arah", text="jumlah_barang",
-                             color_discrete_map={"Kasir lebih sedikit": "#F59E0B", "Kasir lebih banyak": "#4F46E5"},
-                             category_orders={"label": sebaran["label"].tolist()},
-                             labels={"label": "Selisih (kasir − gudang)", "jumlah_barang": "Jumlah barang"})
-                fig.update_traces(textposition="outside", cliponaxis=False)
-                tampil_chart(fig, 340, legend=True)
+                if not beda.empty:
+                    sebaran = (
+                        beda.groupby("selisih")
+                        .size()
+                        .reset_index(name="jumlah_barang")
+                        .sort_values("selisih")
+                    )
+                    sebaran["label"] = sebaran["selisih"].map(
+                        lambda v: f"{int(v):+d}"
+                    )
+                    sebaran["arah"] = sebaran["selisih"].map(
+                        lambda v: "Kasir lebih sedikit" if v < 0 else "Kasir lebih banyak"
+                    )
+                    fig = px.bar(
+                        sebaran,
+                        x="label",
+                        y="jumlah_barang",
+                        color="arah",
+                        text="jumlah_barang",
+                        color_discrete_map={
+                            "Kasir lebih sedikit": "#F59E0B",
+                            "Kasir lebih banyak": "#4F46E5",
+                        },
+                        category_orders={"label": sebaran["label"].tolist()},
+                        labels={
+                            "label": "Selisih (kasir − gudang)",
+                            "jumlah_barang": "Jumlah barang",
+                        },
+                    )
+                    fig.update_traces(textposition="outside", cliponaxis=False)
+                    tampil_chart(fig, 340, legend=True)
+                else:
+                    st.info("Tidak ada barang dengan perbedaan jumlah stok.")
+
+                if not hanya_kasir.empty or not hanya_gudang.empty:
+                    st.warning(
+                        f"Ada {len(hanya_kasir):,} barang hanya di kasir "
+                        f"dan {len(hanya_gudang):,} barang hanya di gudang. "
+                        "Periksa kecocokan kode barang pada daftar di bawah."
+                    )
+
 
     if len(ringkas) > 1:
         with kartu("Perbandingan antar file kasir (%)"):
@@ -566,16 +1095,15 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
     )
 
 
-# ---------- Tab 6: Selisih stok (dari file CSV lokal) ----------
-def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict):
+# ---------- Tab 6: Selisih stok ----------
+def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict, catatan: str | None):
+    if catatan:
+        st.info(catatan)
     if sel.empty:
-        st.info(
-            "Data selisih belum ditemukan. Taruh file CSV discrepancies "
-            "(yang punya kolom `difference` dan `status`) di folder `data/`."
-        )
         return
 
-    nama_peta = master.drop_duplicates("kode_barang").set_index("kode_barang")["nama_barang"] if not master.empty else pd.Series(dtype=str)
+    nama_peta = (master.drop_duplicates("kode_barang").set_index("kode_barang")["nama_barang"]
+                 if not master.empty else pd.Series(dtype=str))
     d = sel.copy()
     d["nama_barang"] = d["kode_barang"].map(nama_peta).fillna(d["kode_barang"])
 
@@ -586,29 +1114,30 @@ def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict):
             | d["kode_barang"].str.contains(f["cari"], case=False, na=False, regex=False)
         ]
     if not f["semua_periode"]:
-        d = d[d["dibuat"].isna() | d["dibuat"].between(f["start"], f["end"] + pd.Timedelta(days=1) - pd.Timedelta(seconds=1))]
+        akhir = f["end"] + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        d = d[d["dibuat"].isna() | d["dibuat"].between(f["start"], akhir)]
 
     if d.empty:
         st.info("Tidak ada data selisih untuk filter ini.")
         return
 
-    d["terbuka"] = d["status"] != "RESOLVED"
+    status_selesai = {"RESOLVED", "SELESAI", "DONE", "COMPLETED"}
+    d["terbuka"] = ~d["status"].isin(status_selesai)
     terbuka = d[d["terbuka"]]
     total_terbuka = int(terbuka["abs_selisih"].sum())
     selesai = int((~d["terbuka"]).sum())
     persen_selesai = selesai / len(d) * 100
 
-    # KPI
     c1, c2, c3 = st.columns(3)
-    c1.metric("Selisih belum selesai", f"{total_terbuka:,}", help="Jumlah selisih (absolut) dari kasus yang belum RESOLVED.")
+    c1.metric("Selisih belum selesai", f"{total_terbuka:,}",
+              help="Jumlah selisih (absolut) dari kasus yang belum selesai.")
     c2.metric("Kasus belum selesai", f"{len(terbuka):,}")
     c3.metric("Sudah selesai", f"{persen_selesai:.1f}%", help=f"{selesai:,} dari {len(d):,} kasus.")
 
-    urut = ["OPEN", "IN_PROGRESS", "RESOLVED"]
+    urut = ["BELUM_DICEK", "OPEN", "IN_PROGRESS", "SELESAI", "RESOLVED"]
     ada = set(d["status"])
     status_ada = [s for s in urut if s in ada] + sorted(ada - set(urut))
 
-    # Baris 1: status & tren
     kiri, kanan = st.columns(2)
     with kiri:
         with kartu("Jumlah kasus berdasarkan status"):
@@ -618,7 +1147,6 @@ def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict):
                          category_orders={"status": status_ada},
                          labels={"status": "Status", "jumlah": "Jumlah kasus"})
             fig.update_traces(textposition="outside", cliponaxis=False)
-            fig.update_layout(showlegend=False)
             tampil_chart(fig, 320, legend=False)
     with kanan:
         with kartu("Kasus baru per minggu"):
@@ -632,7 +1160,6 @@ def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict):
                               labels={"minggu": "Minggu", "kasus_baru": "Kasus baru"})
                 tampil_chart(fig, 320, legend=False)
 
-    # Baris 2: barang & gudang
     kiri, kanan = st.columns(2)
     with kiri:
         with kartu("10 barang dengan selisih terbesar (belum selesai)"):
@@ -659,7 +1186,6 @@ def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict):
                 fig.update_traces(texttemplate="%{text:,}", textposition="outside", cliponaxis=False)
                 tampil_chart(fig, 420, legend=False)
 
-    # Tabel detail
     with st.container(border=True):
         st.markdown("**Daftar selisih**")
         a, b = st.columns(2)
@@ -684,15 +1210,11 @@ def tab_selisih(sel: pd.DataFrame, master: pd.DataFrame, f: dict):
         )
         st.caption(f"Menampilkan {len(tabel):,} kasus.")
 
-    st.caption(
-        "Selisih mengikuti kolom `difference` dari file. "
-        "Filter periode memakai tanggal dibuat (`created_at`); kasus tanpa tanggal tetap ditampilkan."
-    )
-
 
 # ---------- Filter ----------
 def filter_bar(stok: pd.DataFrame) -> dict:
-    tgl = stok["tanggal_pengecekan_terakhir"].dropna() if "tanggal_pengecekan_terakhir" in stok.columns else pd.Series(dtype="datetime64[ns]")
+    tgl = (stok["tanggal_pengecekan_terakhir"].dropna()
+           if "tanggal_pengecekan_terakhir" in stok.columns else pd.Series(dtype="datetime64[ns]"))
     tmin, tmax = (TODAY, TODAY) if tgl.empty else (tgl.min().normalize(), tgl.max().normalize())
 
     with st.container(border=True):
@@ -709,7 +1231,8 @@ def filter_bar(stok: pd.DataFrame) -> dict:
         kategori = r1[2].multiselect("Kategori", kategori_opsi, default=kategori_opsi)
 
         r2 = st.columns(2)
-        sub_opsi = sorted(stok.loc[stok["kategori"].isin(kategori), "subkategori"].dropna().unique()) if "subkategori" in stok.columns else []
+        sub_opsi = (sorted(stok.loc[stok["kategori"].isin(kategori), "subkategori"].dropna().unique())
+                    if "subkategori" in stok.columns else [])
         subkategori = r2[0].multiselect("Subkategori", sub_opsi, default=[], placeholder="Semua subkategori")
         cari = r2[1].text_input("Cari produk / kode", placeholder="mis. socks, FKS-SOC").strip()
 
@@ -735,32 +1258,38 @@ def filter_bar(stok: pd.DataFrame) -> dict:
 
 # ---------- Main ----------
 def main():
+    token_awal, sumber_token = _ambil_token_otomatis()
+    if st.session_state.get("streamlit_ticket_error"):
+        st.error(st.session_state["streamlit_ticket_error"])
+    if "jwt_token_input" not in st.session_state:
+        st.session_state["jwt_token_input"] = token_awal
+
     judul, tombol = st.columns([3, 1])
     judul.title("📦 Dashboard Stok AkutuStocks")
     if tombol.button("Muat ulang data"):
         st.cache_data.clear()
         st.rerun()
 
-    master_csv, stok_csv = load_local()
-    kasir = load_kasir()
-    m_csv = bangun_master_csv(master_csv, kasir)
+    with st.expander("Koneksi ke website (API)", expanded=False):
+        token_input = st.text_input(
+            "JWT Bearer Token",
+            type="password",
+            key="jwt_token_input",
+            placeholder="Tempel token JWT dari login atau kirim via ?token=...",
+        ).strip()
+        if token_input != st.session_state.get("jwt_token", ""):
+            st.session_state["jwt_token"] = token_input
+            sumber_token = "input manual" if token_input else ""
+        token = st.session_state.get("jwt_token", "").strip()
+        if token and sumber_token:
+            st.caption(f"Token aktif ({sumber_token}) · API: {API_URL}")
+        else:
+            st.caption(f"API: {API_URL}")
 
-    if not stok_csv.empty:
-        if not m_csv.empty:
-            stok_csv = stok_csv.merge(m_csv[["kode_barang", "nama_barang", "kategori", "subkategori"]], on="kode_barang", how="left")
-        for kol, isi in (("nama_barang", "(tanpa nama)"), ("kategori", "Tanpa kategori"), ("subkategori", "Umum")):
-            if kol not in stok_csv.columns:
-                stok_csv[kol] = isi
-            else:
-                stok_csv[kol] = stok_csv[kol].fillna(isi)
-    else:
-        stok_csv = pd.DataFrame(columns=[
-            "kode_barang", "nama_barang", "kategori", "subkategori", "gudang",
-            "letak_rak", "jumlah_stok", "tanggal_pengecekan_terakhir",
-        ])
+    master, stok, peta_gudang, selisih_db, sumber, catatan = ambil_data(token)
+    if catatan:
+        st.info(catatan)
 
-    stok = stok_csv
-    master = m_csv
     if not stok.empty:
         stok["tanggal_pengecekan_terakhir"] = to_naive_dt(stok["tanggal_pengecekan_terakhir"])
 
@@ -774,7 +1303,7 @@ def main():
     stok_rekon = terapkan_filter(stok, f, dengan_periode=False)
 
     periode = "Semua periode" if f["semua_periode"] else f"{f['start']:%d %b %Y} – {f['end']:%d %b %Y}"
-    info = ["Sumber: file CSV", periode, f"{len(f['gudang'])} gudang", f"{len(f['kategori'])} kategori"]
+    info = [f"Sumber: {sumber}", periode, f"{len(f['gudang'])} gudang", f"{len(f['kategori'])} kategori"]
     if f["subkategori"]:
         info.append(f"{len(f['subkategori'])} subkategori")
     if f["cari"]:
@@ -787,7 +1316,6 @@ def main():
 
     df = hitung_status(master, stok_f)
 
-    # KPI utama: 3 di baris pertama, 2 di baris kedua supaya tidak sempit
     k1, k2, k3 = st.columns(3)
     k1.metric("Total stok", f"{int(df['jumlah_stok'].sum()):,}")
     k2.metric("Jenis barang", f"{df['kode_barang'].nunique():,}")
@@ -798,7 +1326,7 @@ def main():
               help="Stok sudah di batas minimum atau kurang, tapi belum habis.")
     k5.metric(f"Belum dicek > {BATAS_HARI_CEK} hari", f"{int((df['hari_sejak_cek'] > BATAS_HARI_CEK).sum()):,}")
 
-    sel = load_selisih()
+    sel, catatan_sel = load_selisih(token, peta_gudang, selisih_db)
 
     t1, t2, t3, t4, t5, t6 = st.tabs([
         "Ringkasan", "Gudang & Rak", "Stok Menipis", "Kategori", "Cocokkan Kasir", "Selisih Stok",
@@ -812,9 +1340,9 @@ def main():
     with t4:
         tab_kategori(df)
     with t5:
-        tab_rekonsiliasi(stok_rekon, kasir, f)
+        tab_rekonsiliasi(stok_rekon, load_kasir(), f)
     with t6:
-        tab_selisih(sel, master, f)
+        tab_selisih(sel, master, f, catatan_sel)
 
 
 if __name__ == "__main__":
