@@ -1,10 +1,8 @@
 import os
 import re
-from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
-import requests
 import streamlit as st
 
 try:
@@ -18,8 +16,6 @@ st.set_page_config(
     layout="wide",
 )
 
-APP_DIR = Path(__file__).parent
-DATA_DIR = APP_DIR / "data"
 TODAY = pd.Timestamp.today().normalize()
 BATAS_HARI_CEK = 30
 PALET = ["#4F46E5", "#06B6D4", "#F59E0B", "#10B981", "#EF4444", "#8B5CF6", "#EC4899", "#64748B"]
@@ -36,17 +32,6 @@ def _get_secret_or_env(key: str, default: str = "") -> str:
     return os.getenv(key, default).strip()
 
 
-DEFAULT_API_URL = "http://localhost:3000/api/v1"
-API_URL = _get_secret_or_env("API_URL", DEFAULT_API_URL) or DEFAULT_API_URL
-
-# Endpoint data selisih di backend. Ganti kalau nama route-nya berbeda.
-# Bisa diisi beberapa route dipisah koma, mis. "/stock-discrepancies,/discrepancies".
-ENDPOINT_SELISIH = _get_secret_or_env("ENDPOINT_SELISIH", "/discrepancies") or "/discrepancies"
-ENDPOINT_SELISIH_KANDIDAT = [e.strip() for e in ENDPOINT_SELISIH.split(",") if e.strip()] + [
-    "/stock-discrepancies", "/discrepancy", "/stock-counts/discrepancies",
-    "/imports/discrepancies", "/reports/discrepancies",
-]
-
 STOK_KOLOM = [
     "kode_barang", "nama_barang", "kategori", "subkategori", "gudang",
     "letak_rak", "jumlah_stok", "tanggal_pengecekan_terakhir",
@@ -55,78 +40,6 @@ STOK_KOLOM = [
 
 def _get_db_url() -> str:
     return _get_secret_or_env("DATABASE_URL", "")
-
-
-def _get_default_api_token() -> str:
-    return _get_secret_or_env("API_TOKEN", "") or _get_secret_or_env("DEFAULT_JWT_TOKEN", "")
-
-
-
-def _ambil_token_otomatis() -> tuple[str, str]:
-    # Prioritaskan tiket dari frontend React.
-    ticket = st.query_params.get("ticket", "")
-
-    if isinstance(ticket, list):
-        ticket = ticket[0] if ticket else ""
-
-    if isinstance(ticket, str) and ticket.strip():
-        ticket = ticket.strip()
-
-        # Hapus tiket dari URL agar tidak digunakan ulang.
-        if "ticket" in st.query_params:
-            del st.query_params["ticket"]
-
-        try:
-            response = requests.post(
-                f"{API_URL.rstrip('/')}/auth/streamlit-ticket/exchange",
-                json={"ticket": ticket},
-                timeout=10,
-            )
-            response.raise_for_status()
-
-            payload = response.json()
-            token = payload.get("data", {}).get("token", "")
-
-            if not payload.get("success") or not token:
-                raise ValueError("Backend tidak memberikan JWT.")
-
-            st.session_state["jwt_token"] = token
-            st.session_state["jwt_token_input"] = token
-            st.session_state.pop("streamlit_ticket_error", None)
-
-            return token, "tiket dari website"
-
-        except Exception as exc:
-            st.session_state["jwt_token"] = ""
-            st.session_state["jwt_token_input"] = ""
-            st.session_state["streamlit_ticket_error"] = (
-                f"Gagal menghubungkan tiket Streamlit: {exc}"
-            )
-            return "", ""
-
-    # Dukungan token melalui URL lama.
-    for param_key in ("token", "jwt", "access_token"):
-        raw_param = st.query_params.get(param_key)
-
-        if isinstance(raw_param, list):
-            raw_param = raw_param[0] if raw_param else ""
-
-        if isinstance(raw_param, str) and raw_param.strip():
-            tok = raw_param.strip()
-            st.session_state["jwt_token"] = tok
-            st.session_state["jwt_token_input"] = tok
-            return tok, "otomatis dari URL"
-
-    if st.session_state.get("jwt_token", "").strip():
-        return st.session_state["jwt_token"].strip(), "sesi aktif"
-
-    default_tok = _get_default_api_token()
-    if default_tok:
-        st.session_state["jwt_token"] = default_tok
-        st.session_state["jwt_token_input"] = default_tok
-        return default_tok, "otomatis dari konfigurasi server"
-
-    return "", ""
 
 
 # ---------- Helper tampilan ----------
@@ -199,45 +112,7 @@ def _kunci_gudang(v) -> str:
     return str(v)
 
 
-def _extract_list(payload):
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        data = payload.get("data", payload)
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            for key in (
-                "items", "rows", "products", "warehouses", "stocks",
-                "stockCounts", "stock_counts", "discrepancies", "imports", "batches",
-            ):
-                if isinstance(data.get(key), list):
-                    return data[key]
-    return []
-
-
-def cari_file(nama: str):
-    for folder in (DATA_DIR, APP_DIR):
-        p = folder / nama
-        if p.exists():
-            return p
-    return None
-
-
-# ---------- Akses API & Database ----------
-@st.cache_data(ttl=30, show_spinner=False)
-def fetch_api(endpoint: str, token: str):
-    if not API_URL or not token.strip():
-        return None, "Token JWT belum diisi."
-    headers = {"Authorization": f"Bearer {token.strip()}"}
-    try:
-        res = requests.get(f"{API_URL.rstrip('/')}{endpoint}", headers=headers, timeout=10)
-        res.raise_for_status()
-        return res.json(), None
-    except Exception as exc:
-        return None, str(exc)
-
-
+# ---------- Akses database ----------
 @st.cache_data(ttl=30, show_spinner=False)
 def query_db(sql: str, params: tuple = ()):
     db_url = _get_db_url()
@@ -324,15 +199,17 @@ def _normalize_from_db():
         """
     )
     if prod_err:
-        return None, None, {}, pd.DataFrame(), f"Koneksi DB gagal ({prod_err})."
+        return None, None, {}, pd.DataFrame(), f"Koneksi/query database gagal ({prod_err})."
 
-    wh_rows, _ = query_db("SELECT id, name FROM public.warehouses")
+    wh_rows, wh_err = query_db("SELECT id, name FROM public.warehouses")
+    if wh_err:
+        return None, None, {}, pd.DataFrame(), f"Query tabel warehouses gagal ({wh_err})."
     wh_map = {}
     for w in (wh_rows or []):
         if w.get("id") is not None:
             wh_map[str(w["id"])] = w.get("name") or f"Gudang {w['id']}"
 
-    stock_rows, _ = query_db(
+    stock_rows, stock_err = query_db(
         """
         SELECT
             COALESCE(p.code, s.product_id::text) AS kode_barang,
@@ -347,6 +224,8 @@ def _normalize_from_db():
         LEFT JOIN public.warehouses w ON w.id = s.warehouse_id
         """
     )
+    if stock_err:
+        return None, None, {}, pd.DataFrame(), f"Query tabel stocks gagal ({stock_err})."
 
     disc_df, _ = _query_selisih_db()
 
@@ -355,112 +234,6 @@ def _normalize_from_db():
     if not stok_df.empty:
         stok_df["tanggal_pengecekan_terakhir"] = to_naive_dt(stok_df["tanggal_pengecekan_terakhir"])
     return master_df, stok_df, wh_map, disc_df, None
-
-
-def _normalize_from_api(token: str):
-    """Return (master, stok, peta_gudang, error)."""
-    prod_raw, prod_err = fetch_api("/products", token)
-    wh_raw, wh_err = fetch_api("/warehouses", token)
-
-    if prod_err and wh_err:
-        return None, None, {}, f"API tidak dapat diakses ({prod_err}). Memakai CSV lokal."
-
-    products = _extract_list(prod_raw)
-    warehouses = _extract_list(wh_raw)
-    if not products:
-        return None, None, {}, "Endpoint /products kosong atau belum mengembalikan daftar produk."
-
-    wh_map = {}
-    for w in warehouses:
-        wid = w.get("id") or w.get("warehouse_id") or w.get("id_gudang")
-        wname = w.get("name") or w.get("warehouse_name") or w.get("nama_gudang")
-        if wid is not None:
-            wh_map[str(wid)] = wname or f"Gudang {wid}"
-
-    master_rows, stock_rows = [], []
-    for p in products:
-        pid = p.get("id") or p.get("product_id")
-        kode = str(p.get("sku") or p.get("kode_barang") or p.get("code") or pid or "")
-        nama = str(p.get("name") or p.get("nama_barang") or "(tanpa nama)")
-        kategori = str(
-            p.get("category_name")
-            or p.get("kategori")
-            or (p.get("category", {}).get("name") if isinstance(p.get("category"), dict) else None)
-            or p.get("category_id")
-            or "Tanpa kategori"
-        )
-        min_stok = pd.to_numeric(
-            p.get("min_stock") if p.get("min_stock") is not None else p.get("minimum_stok", 0),
-            errors="coerce",
-        )
-        min_stok = 0 if pd.isna(min_stok) else min_stok
-        master_rows.append({"kode_barang": kode, "nama_barang": nama,
-                            "kategori": kategori, "minimum_stok": min_stok})
-
-        nested = p.get("stocks") or p.get("inventories") or p.get("warehouse_stocks")
-        if isinstance(nested, list) and nested:
-            for s in nested:
-                wid = str(s.get("warehouse_id") or s.get("id_gudang") or "")
-                gudang_label = (
-                    s.get("warehouse_name") or wh_map.get(wid)
-                    or (f"Gudang {wid}" if wid else "Gudang Utama")
-                )
-                qty = pd.to_numeric(
-                    s.get("quantity") if s.get("quantity") is not None else s.get("jumlah_stok", 0),
-                    errors="coerce",
-                )
-                tgl = s.get("last_checked_at") or s.get("tanggal_pengecekan_terakhir") or s.get("updated_at")
-                rak = s.get("rack_location") or s.get("letak_rak") or ""
-                stock_rows.append({
-                    "kode_barang": kode, "nama_barang": nama, "kategori": kategori,
-                    "gudang": gudang_label, "letak_rak": str(rak),
-                    "jumlah_stok": 0 if pd.isna(qty) else qty,
-                    "tanggal_pengecekan_terakhir": tgl,
-                })
-        else:
-            qty = pd.to_numeric(
-                p.get("total_stock") if p.get("total_stock") is not None else p.get("jumlah_stok", 0),
-                errors="coerce",
-            )
-            tgl = p.get("last_checked_at") or p.get("tanggal_pengecekan_terakhir") or p.get("updated_at")
-            rak = p.get("rack_location") or p.get("letak_rak") or ""
-            stock_rows.append({
-                "kode_barang": kode, "nama_barang": nama, "kategori": kategori,
-                "gudang": p.get("warehouse_name") or "Semua Gudang", "letak_rak": str(rak),
-                "jumlah_stok": 0 if pd.isna(qty) else qty,
-                "tanggal_pengecekan_terakhir": tgl,
-            })
-
-    master_df = pd.DataFrame(master_rows).drop_duplicates("kode_barang")
-    stok_df = pd.DataFrame(stock_rows)
-    if not stok_df.empty:
-        stok_df["tanggal_pengecekan_terakhir"] = to_naive_dt(stok_df["tanggal_pengecekan_terakhir"])
-    return master_df, stok_df, wh_map, None
-
-
-# ---------- Akses CSV lokal (dipakai kalau token & DB tidak dipakai / gagal) ----------
-@st.cache_data(ttl=60, show_spinner=False)
-def read_csv(path: str) -> pd.DataFrame:
-    return pd.read_csv(path, encoding="utf-8-sig")
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def load_local():
-    master_path = cari_file("barang_master_akutustocks.csv")
-    stok_path = cari_file("stok_barang_akutustocks.csv")
-
-    if master_path is None or stok_path is None:
-        master_empty = pd.DataFrame(columns=["kode_barang", "nama_barang", "id_kategori", "minimum_stok"])
-        stok_empty = pd.DataFrame(columns=["kode_barang", "id_gudang", "gudang", "letak_rak",
-                                           "jumlah_stok", "tanggal_pengecekan_terakhir"])
-        return master_empty, stok_empty
-
-    master = read_csv(str(master_path))
-    master = master[["kode_barang", "nama_barang", "id_kategori", "minimum_stok"]].drop_duplicates("kode_barang")
-    stok = read_csv(str(stok_path))
-    stok["tanggal_pengecekan_terakhir"] = to_naive_dt(stok["tanggal_pengecekan_terakhir"])
-    stok["gudang"] = "Gudang " + stok["id_gudang"].astype(str)
-    return master, stok
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -511,116 +284,45 @@ def load_kasir_db() -> pd.DataFrame:
 
 
 def load_kasir() -> pd.DataFrame:
-    """Kasir: database dulu, kalau kosong/gagal pakai CSV lokal."""
-    df = load_kasir_db()
-    return df if not df.empty else load_kasir_csv()
+    """Data kasir hanya dibaca dari database."""
+    return load_kasir_db()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def load_kasir_csv() -> pd.DataFrame:
-    cols = ["batch", "kode_barang", "nama_barang_kasir", "stok_kasir", "kategori_raw"]
-    files = {}
-    for pola_folder, pola in ((DATA_DIR / "kasir", "*.csv"),
-                              (DATA_DIR, "data_import_kasir*.csv"),
-                              (APP_DIR, "data_import_kasir*.csv")):
-        if pola_folder.exists():
-            for f in pola_folder.glob(pola):
-                files[f.resolve()] = f
-    frames = []
-    for f in sorted(files.values()):
-        df = read_csv(str(f)).rename(columns={
-            "data_kode_barang": "kode_barang",
-            "data_nama_barang": "nama_barang_kasir",
-            "data_stok": "stok_kasir",
-            "kategori": "kategori_raw",
-        })
-        df["batch"] = f.stem
-        for c in cols:
-            if c not in df.columns:
-                df[c] = pd.NA
-        frames.append(df[cols])
-    if not frames:
-        return tambah_kolom_kategori(pd.DataFrame(columns=cols), "kategori_raw")
-    return tambah_kolom_kategori(pd.concat(frames, ignore_index=True), "kategori_raw")
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def load_selisih_csv_raw() -> pd.DataFrame:
-    """Baca file discrepancies CSV lokal (data/ atau folder app), mentah."""
-    files = {}
-    for folder in (DATA_DIR, APP_DIR):
-        if folder.exists():
-            for f in folder.glob("*discrepanc*.csv"):
-                files[f.resolve()] = f
-    frames = []
-    for f in sorted(files.values()):
-        df = read_csv(str(f))
-        if {"difference", "status", "product_id"} <= set(df.columns):
-            frames.append(df)
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-
-
-def bangun_master_csv(master_csv: pd.DataFrame, kasir: pd.DataFrame) -> pd.DataFrame:
-    kolom = ["kode_barang", "nama_barang", "kategori", "subkategori", "minimum_stok"]
-    if master_csv.empty or "kode_barang" not in master_csv.columns:
-        return pd.DataFrame(columns=kolom)
-
-    m = master_csv.copy()
-    peta_kode = (
-        kasir.dropna(subset=["kategori_raw"]).drop_duplicates("kode_barang")
-        .set_index("kode_barang")["kategori_raw"]
-        if not kasir.empty else pd.Series(dtype=str)
-    )
-    m["kategori_raw"] = m["kode_barang"].map(peta_kode)
-
-    if "id_kategori" in m.columns:
-        peta_id = (
-            m.dropna(subset=["kategori_raw"]).drop_duplicates("id_kategori")
-            .set_index("id_kategori")["kategori_raw"]
+def ambil_data():
+    """Ambil seluruh data utama hanya dari PostgreSQL."""
+    kosong = pd.DataFrame()
+    if not _get_db_url():
+        return kosong, kosong, {}, kosong, "Database PostgreSQL", (
+            "DATABASE_URL belum diatur di .streamlit/secrets.toml."
         )
-        m["kategori_raw"] = m["kategori_raw"].fillna(m["id_kategori"].map(peta_id))
+    if psycopg2 is None:
+        return kosong, kosong, {}, kosong, "Database PostgreSQL", (
+            "Modul psycopg2 belum terpasang (pip install psycopg2-binary)."
+        )
 
-    m = tambah_kolom_kategori(m, "kategori_raw")
-    return m[kolom]
+    m_db, s_db, peta_db, disc_db, err_db = _normalize_from_db()
+    if err_db:
+        return kosong, kosong, {}, kosong, "Database PostgreSQL", err_db
+    if s_db is None or s_db.empty:
+        return (
+            m_db if m_db is not None else kosong,
+            kosong,
+            peta_db,
+            disc_db,
+            "Database PostgreSQL",
+            "Koneksi database berhasil, tetapi tabel stocks belum berisi data.",
+        )
 
-
-def ambil_data(token: str):
-    """Return (master, stok, peta_gudang, selisih_db, sumber, catatan)."""
-    catatan = None
-    if token:
-        m_api, s_api, peta, err = _normalize_from_api(token)
-        if m_api is not None and s_api is not None and not s_api.empty:
-            m = tambah_kolom_kategori(m_api, "kategori")
-            s = tambah_kolom_kategori(s_api, "kategori")
-            return m, s, peta, pd.DataFrame(), f"API backend ({API_URL})", None
-        catatan = err or "API tidak mengembalikan data stok."
-
-    if _get_db_url():
-        m_db, s_db, peta_db, disc_db, err_db = _normalize_from_db()
-        if err_db is None and s_db is not None and not s_db.empty:
-            m = tambah_kolom_kategori(m_db if m_db is not None and not m_db.empty else pd.DataFrame(columns=["kode_barang", "nama_barang", "kategori", "minimum_stok"]), "kategori")
-            s = tambah_kolom_kategori(s_db, "kategori")
-            return m, s, peta_db, disc_db, "Database Supabase (PostgreSQL)", None
-        if err_db and not catatan:
-            catatan = err_db
-
-    m_csv, s_csv = load_local()
-    m = bangun_master_csv(m_csv, load_kasir())
-    s = s_csv.copy()
-    if s.empty:
-        s = pd.DataFrame(columns=STOK_KOLOM)
-    else:
-        if not m.empty:
-            s = s.merge(m[["kode_barang", "nama_barang", "kategori", "subkategori"]], on="kode_barang", how="left")
-        for kol, isi in (("nama_barang", "(tanpa nama)"), ("kategori", "Tanpa kategori"), ("subkategori", "Umum")):
-            if kol not in s.columns:
-                s[kol] = isi
-            else:
-                s[kol] = s[kol].fillna(isi)
-    return m, s, {}, pd.DataFrame(), "File CSV lokal", catatan
+    master = tambah_kolom_kategori(
+        m_db if m_db is not None and not m_db.empty
+        else pd.DataFrame(columns=["kode_barang", "nama_barang", "kategori", "minimum_stok"]),
+        "kategori",
+    )
+    stok = tambah_kolom_kategori(s_db, "kategori")
+    return master, stok, peta_db, disc_db, "Database PostgreSQL", None
 
 
-# ---------- Selisih: dari API, DB, atau CSV ----------
+# ---------- Selisih: database ----------
 def normalisasi_selisih(d: pd.DataFrame, peta_gudang: dict) -> pd.DataFrame:
     if d.empty:
         return pd.DataFrame()
@@ -647,47 +349,23 @@ def normalisasi_selisih(d: pd.DataFrame, peta_gudang: dict) -> pd.DataFrame:
     return s
 
 
-def load_selisih(token: str, peta_gudang: dict, selisih_db: pd.DataFrame | None = None):
-    """Return (data_selisih, catatan). Urutan: API -> DB -> CSV lokal."""
-    err_api = None
-    if token:
-        for ep in dict.fromkeys(ENDPOINT_SELISIH_KANDIDAT):
-            raw, err = fetch_api(ep, token)
-            if not err:
-                s = normalisasi_selisih(pd.DataFrame(_extract_list(raw)), peta_gudang)
-                if not s.empty:
-                    return s, None
-                err_api = f"Data selisih dari API ({ep}) kosong, atau nama kolomnya belum cocok."
-                break
-            if err_api is None:
-                err_api = f"Selisih dari API ({ep}) gagal diambil: {err}"
-            if "404" not in err:      # selain 404 (token salah, server mati) tidak perlu coba route lain
-                break
-
-    # Cadangan 1: tabel selisih di database
-    err_db = None
+def load_selisih(peta_gudang: dict, selisih_db: pd.DataFrame | None = None):
+    """Return data selisih dari database saja."""
     kandidat_db = selisih_db if selisih_db is not None else pd.DataFrame()
     if kandidat_db.empty:
         if _get_db_url():
             kandidat_db, err_db = _query_selisih_db()
         else:
-            err_db = "DATABASE_URL belum terbaca (cek .streamlit/secrets.toml di folder tempat streamlit dijalankan)."
+            err_db = "DATABASE_URL belum terbaca (cek .streamlit/secrets.toml)."
+    else:
+        err_db = None
     if not kandidat_db.empty:
         s_db = normalisasi_selisih(kandidat_db, peta_gudang)
         if not s_db.empty:
-            return s_db, None
-    elif psycopg2 is None and _get_db_url():
+            return s_db, f"Database: {err_db}" if err_db else None
+    if psycopg2 is None and _get_db_url():
         err_db = "Modul psycopg2 belum terpasang (pip install psycopg2-binary)."
-
-    # Cadangan 2: CSV lokal
-    s_csv = normalisasi_selisih(load_selisih_csv_raw(), {})
-    if not s_csv.empty:
-        return s_csv, None
-
-    if err_api or err_db:
-        bagian = [b for b in (err_api, f"Database: {err_db}" if err_db else None) if b]
-        return pd.DataFrame(), " ".join(bagian)
-    return pd.DataFrame(), None
+    return pd.DataFrame(), f"Database: {err_db}" if err_db else None
 
 
 # ---------- Logika data ----------
@@ -924,8 +602,7 @@ def tab_kategori(df: pd.DataFrame):
 # ---------- Tab 5: Rekonsiliasi kasir ----------
 def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
     if kasir.empty:
-        st.info("Data kasir belum ditemukan. Pastikan `DATABASE_URL` terisi dan tabel `import_items` berisi data, "
-                "atau taruh file CSV kasir di folder `data/kasir/`.")
+        st.info("Data kasir belum ditemukan. Pastikan `DATABASE_URL` terisi dan tabel `import_items` berisi data.")
         return
 
     kasir = kasir.copy()
@@ -1056,7 +733,6 @@ def tab_rekonsiliasi(stok: pd.DataFrame, kasir: pd.DataFrame, f: dict):
                         f"dan {len(hanya_gudang):,} barang hanya di gudang. "
                         "Periksa kecocokan kode barang pada daftar di bawah."
                     )
-
 
     if len(ringkas) > 1:
         with kartu("Perbandingan antar file kasir (%)"):
@@ -1258,35 +934,13 @@ def filter_bar(stok: pd.DataFrame) -> dict:
 
 # ---------- Main ----------
 def main():
-    token_awal, sumber_token = _ambil_token_otomatis()
-    if st.session_state.get("streamlit_ticket_error"):
-        st.error(st.session_state["streamlit_ticket_error"])
-    if "jwt_token_input" not in st.session_state:
-        st.session_state["jwt_token_input"] = token_awal
-
     judul, tombol = st.columns([3, 1])
-    judul.title("Dashboard Stok AkutuStocks")
+    judul.title("📦 Dashboard Stok AkutuStocks")
     if tombol.button("Muat ulang data"):
         st.cache_data.clear()
         st.rerun()
 
-    with st.expander("Koneksi ke website (API)", expanded=False):
-        token_input = st.text_input(
-            "JWT Bearer Token",
-            type="password",
-            key="jwt_token_input",
-            placeholder="Tempel token JWT dari login atau kirim via ?token=...",
-        ).strip()
-        if token_input != st.session_state.get("jwt_token", ""):
-            st.session_state["jwt_token"] = token_input
-            sumber_token = "input manual" if token_input else ""
-        token = st.session_state.get("jwt_token", "").strip()
-        if token and sumber_token:
-            st.caption(f"Token aktif ({sumber_token}) · API: {API_URL}")
-        else:
-            st.caption(f"API: {API_URL}")
-
-    master, stok, peta_gudang, selisih_db, sumber, catatan = ambil_data(token)
+    master, stok, peta_gudang, selisih_db, sumber, catatan = ambil_data()
     if catatan:
         st.info(catatan)
 
@@ -1326,7 +980,7 @@ def main():
               help="Stok sudah di batas minimum atau kurang, tapi belum habis.")
     k5.metric(f"Belum dicek > {BATAS_HARI_CEK} hari", f"{int((df['hari_sejak_cek'] > BATAS_HARI_CEK).sum()):,}")
 
-    sel, catatan_sel = load_selisih(token, peta_gudang, selisih_db)
+    sel, catatan_sel = load_selisih(peta_gudang, selisih_db)
 
     t1, t2, t3, t4, t5, t6 = st.tabs([
         "Ringkasan", "Gudang & Rak", "Stok Menipis", "Kategori", "Cocokkan Kasir", "Selisih Stok",
