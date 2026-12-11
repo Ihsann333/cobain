@@ -196,6 +196,7 @@ def _normalize_from_db():
             COALESCE(p.category, 'Tanpa kategori') AS kategori,
             COALESCE(p.min_stock, 0) AS minimum_stok
         FROM public.products p
+        WHERE p.deleted_at IS NULL
         """
     )
     if prod_err:
@@ -218,10 +219,11 @@ def _normalize_from_db():
             COALESCE(w.name, 'Gudang ' || COALESCE(s.warehouse_id::text, '')) AS gudang,
             COALESCE(s.rack_location, '') AS letak_rak,
             COALESCE(s.quantity, 0) AS jumlah_stok,
-            COALESCE(s.last_checked_at, s.updated_at) AS tanggal_pengecekan_terakhir
+            s.last_checked_at AS tanggal_pengecekan_terakhir
         FROM public.stocks s
         LEFT JOIN public.products p ON p.id = s.product_id
         LEFT JOIN public.warehouses w ON w.id = s.warehouse_id
+        WHERE p.deleted_at IS NULL
         """
     )
     if stock_err:
