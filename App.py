@@ -937,7 +937,7 @@ def filter_bar(stok: pd.DataFrame) -> dict:
 # ---------- Main ----------
 def main():
     judul, tombol = st.columns([3, 1])
-    judul.title("📦 Dashboard Stok AkutuStocks")
+    judul.title("Dashboard Stok AkutuStocks")
     if tombol.button("Muat ulang data"):
         st.cache_data.clear()
         st.rerun()
